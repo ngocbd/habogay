@@ -1,0 +1,20 @@
+[package]
+name = "hbg"
+version = "0.1.0"
+edition = "2021"
+description = "Habogay (hbg): AI-native, content-addressed programming language unifying algebraic effects, OCap, static taint tracking, and durable execution."
+license = "MIT"
+
+[[bin]]
+name = "hbg"
+path = "src/main.rs"
+
+[lib]
+name = "hbg"
+path = "src/lib.rs"
+
+[dependencies]
+blake3 = "1.5"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
