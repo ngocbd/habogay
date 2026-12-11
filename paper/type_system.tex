@@ -1,0 +1,153 @@
+\section{Type, Capability, and Taint System}
+\label{sec:typesystem}
+
+The static semantics of $\lhbg$ enforces type safety, effect discipline, object-capability attenuation, and information-flow integrity in a single inductive judgment:
+\[
+  \hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}
+\]
+where $\Gamma$ maps De Bruijn variable indices to $T@\tau$, $C$ maps capability indices to concrete capabilities $c \in \mathsf{Cap}$, $pc \in \mathcal{L}$ is the program-counter taint label, $T@\tau$ is the result type and taint, and $E \subseteq \mathsf{Eff}$ is the effect row.
+
+\subsection{Security Lattice and Capability Attenuation}
+
+The two-point taint lattice $(\mathcal{L}, \tle, \tjoin)$ satisfies $\Trusted \tle \Untrusted$ with $\Trusted \tjoin \Trusted = \Trusted$ and $\tau_1 \tjoin \tau_2 = \Untrusted$ otherwise.
+
+\begin{definition}[Capability Attenuation $\caple$]
+The partial order $\caple$ on $\mathsf{Cap}$ is the smallest relation satisfying:
+\begin{align*}
+  \capty{NetCap}\langle h_c, M_c \rangle \caple \capty{NetCap}\langle h_p, M_p \rangle &\iff \kw{hostMatch}(h_c, h_p) \land \emptyset \neq M_c \subseteq M_p \\
+  \capty{FsCap}\langle d_c, m_c \rangle \caple \capty{FsCap}\langle d_p, m_p \rangle &\iff \kw{dirSubpath}(d_c, d_p) \land \kw{modeLe}(m_c, m_p) \\
+  \capty{LlmCap}\langle N_c \rangle \caple \capty{LlmCap}\langle N_p \rangle &\iff 0 < N_c \le N_p \\
+  \capty{ClockCap} \caple \capty{ClockCap} &\qquad
+  \capty{ApprovalCap}\langle ch_c \rangle \caple \capty{ApprovalCap}\langle ch_p \rangle \iff ch_c = ch_p.
+\end{align*}
+\end{definition}
+
+Clearly $\caple$ is reflexive and transitive: repeated attenuation across nested scopes can never amplify authority beyond the root capability environment.
+
+\subsection{Static Typing Rules}
+
+\begin{figure}[t]
+\centering
+\small
+\begin{gather*}
+\irule{T-Val}{
+  \vdash_{\mathrm{base}} v : T
+}{
+  \hastype{\Gamma}{C}{pc}{v^\tau}{T@\tau}{\emptyset}
+}
+\qquad
+\irule{T-Var}{
+  \Gamma(i) = T@\tau
+}{
+  \hastype{\Gamma}{C}{pc}{\kw{var}(i)}{T@\tau}{\emptyset}
+}
+\\[6pt]
+\irule{T-Let}{
+  \hastype{\Gamma}{C}{pc}{e_1}{T_1@\tau_1}{E_1} \qquad
+  \hastype{T_1@\tau_1 :: \Gamma}{C}{pc}{e_2}{T_2@\tau_2}{E_2}
+}{
+  \hastype{\Gamma}{C}{pc}{\kw{let}\; e_1\; \kw{in}\; e_2}{T_2@\tau_2}{E_1 \cup E_2}
+}
+\\[6pt]
+\irule{T-BinOp}{
+  \hastype{\Gamma}{C}{pc}{e_1}{T_1@\tau_1}{E_1} \qquad
+  \hastype{\Gamma}{C}{pc}{e_2}{T_2@\tau_2}{E_2}
+}{
+  \hastype{\Gamma}{C}{pc}{e_1 \oplus e_2}{T_{\text{res}}@(\tau_1 \tjoin \tau_2)}{E_1 \cup E_2}
+}
+\\[6pt]
+\irule{T-If}{
+  \begin{array}{c}
+  \hastype{\Gamma}{C}{pc}{e_c}{\ty{Bool}@\tau_c}{E_c} \qquad pc' = pc \tjoin \tau_c \\
+  \hastype{\Gamma}{C}{pc'}{e_1}{T@\tau_1}{E_1} \qquad
+  \hastype{\Gamma}{C}{pc'}{e_2}{T@\tau_2}{E_2}
+  \end{array}
+}{
+  \hastype{\Gamma}{C}{pc}{\kw{if}\; e_c\; e_1\; e_2}{T@(\tau_c \tjoin \tau_1 \tjoin \tau_2)}{E_c \cup E_1 \cup E_2}
+}
+\\[6pt]
+\irule{T-Attenuate}{
+  C(c_i) = c_p \qquad c' \caple c_p \qquad \hastype{\Gamma}{c' :: C}{pc}{e}{T@\tau}{E}
+}{
+  \hastype{\Gamma}{C}{pc}{\kw{attenuate}\; c_i\; c'\; \kw{in}\; e}{T@\tau}{E}
+}
+\\[6pt]
+\irule{T-Sanitize}{
+  \hastype{\Gamma}{C}{pc}{e}{T@\tau}{E} \qquad p \in \mathsf{AuditedPolicies}
+}{
+  \hastype{\Gamma}{C}{pc}{\kw{sanitize}_p(e)}{T@\Trusted}{E}
+}
+\\[6pt]
+\irule{T-NetGet}{
+  \begin{array}{c}
+  C(c_i) = \capty{NetCap}\langle h, M \rangle \quad \texttt{"GET"} \in M \quad \kw{hostMatch}(\kw{host}(u), h) \\
+  \hastype{\Gamma}{C}{pc}{u}{\ty{Str}@\tau_u}{E_u}
+  \end{array}
+}{
+  \hastype{\Gamma}{C}{pc}{\kw{perform}\; \eff{Net}.\kw{net\text{-}get}(c_i, u)}{\ty{Str}@\Untrusted}{E_u \cup \{\eff{Net}\}}
+}
+\\[6pt]
+\irule{T-FsWrite}{
+  \begin{array}{c}
+  C(c_i) = \capty{FsCap}\langle d, m \rangle \quad \texttt{"w"} \in m \quad \kw{dirSubpath}(p, d) \quad pc = \Trusted \\
+  \hastype{\Gamma}{C}{pc}{p}{\ty{Str}@\Trusted}{E_p} \quad
+  \hastype{\Gamma}{C}{pc}{s}{\ty{Str}@\Trusted}{E_s}
+  \end{array}
+}{
+  \hastype{\Gamma}{C}{pc}{\kw{perform}\; \eff{Fs}.\kw{fs\text{-}write}(c_i, p, s)}{\ty{Unit}@\Trusted}{E_p \cup E_s \cup \{\eff{Fs}\}}
+}
+\\[6pt]
+\irule{T-Infer}{
+  \begin{array}{c}
+  C(c_i) = \capty{LlmCap}\langle N \rangle \quad N > 0 \quad pc = \Trusted \quad \kw{ValidSchema}(T) \\
+  \hastype{\Gamma}{C}{pc}{q}{\ty{Str}@\Trusted}{E_q} \quad
+  \hastype{\Gamma}{C}{pc}{x}{\ty{Str}@\tau_x}{E_x}
+  \end{array}
+}{
+  \hastype{\Gamma}{C}{pc}{\kw{perform}\; \eff{Infer}.\kw{infer}(c_i, T, q, x)}{T@\Untrusted}{E_q \cup E_x \cup \{\eff{Infer}\}}
+}
+\end{gather*}
+\caption{Core typing, OCap, and taint-tracking inference rules of $\lhbg$.}
+\label{fig:typing}
+\end{figure}
+
+Figure~\ref{fig:typing} presents the core inference rules matching the specifications in \texttt{docs/02\_ocap\_taint\_spec.md} and \texttt{docs/04\_neuro\_symbolic.md}. Crucially:
+\begin{itemize}
+  \item \textsc{T-If} raises the program counter to $pc' = pc \tjoin \tau_c$, blocking implicit flows into sensitive sinks (\textsc{T-FsWrite}, \textsc{T-Infer}, \textsc{T-NetPost}).
+  \item \textsc{T-NetGet} and \textsc{T-Infer} unconditionally assign return taint $\Untrusted$.
+  \item \textsc{T-FsWrite} requires both payload taint $\Trusted$ and $pc = \Trusted$, plus an in-scope $\capty{FsCap}$ with write permission.
+  \item \textsc{T-Sanitize} is the unique rule that lowers taint from $\Untrusted$ to $\Trusted$.
+\end{itemize}
+
+\subsection{Security Theorems}
+
+We say a runtime state $\sigma$ is \emph{capability-consistent} with static capability context $C$, written $\sigma \models_{\mathrm{cap}} C$, iff for every index $i < |C|$, $\Sigma_{\text{cap}}(i) \caple C(i)$. We say an observable trace event $\mathit{ev}$ is \emph{authorized by $C$}, written $\mathsf{Authorized}(C, \mathit{ev})$, iff:
+\begin{itemize}
+  \item $\mathit{ev} \in \{\kw{none}, \kw{sanitize}(p)\}$, or
+  \item $\mathit{ev} = \kw{net}(h, \mathit{meth})$ and $\exists\, c_i \in C,\; c_i = \capty{NetCap}\langle h_0, M \rangle \land \kw{hostMatch}(h, h_0) \land \mathit{meth} \in M$, or
+  \item $\mathit{ev} = \kw{fsWrite}(d, \tau)$ and $\exists\, c_i \in C,\; c_i = \capty{FsCap}\langle d_0, m \rangle \land \kw{dirSubpath}(d, d_0) \land \texttt{"w"} \in m$, or
+  \item $\mathit{ev} = \kw{infer}(k)$ and $\exists\, c_i \in C,\; c_i = \capty{LlmCap}\langle N \rangle \land k \le N$.
+\end{itemize}
+
+\begin{lemma}[Type and Taint Preservation]
+\label{lem:preservation}
+If $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$, $\sigma \models_{\mathrm{cap}} C$, and $\step{\sigma}{e}{\mathit{ev}}{\sigma'}{e'}$, then there exist $C'$, $\tau' \tle \tau$, and $E' \subseteq E$ such that $\hastype{\Gamma}{C'}{pc}{e'}{T@\tau'}{E'}$ and $\sigma' \models_{\mathrm{cap}} C'$, where every capability in $C'$ is attenuated from some capability in $C$.
+\end{lemma}
+
+\begin{theorem}[Capability Safety]
+\label{thm:cap-safety}
+If $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$, $\sigma \models_{\mathrm{cap}} C$, and $\step{\sigma}{e}{\mathit{ev}}{\sigma'}{e'}$, then $\mathsf{Authorized}(C, \mathit{ev})$. By induction over Lemma~\ref{lem:preservation} and transitivity of $\caple$, every event along any multi-step trace $\multistep{\sigma}{e}{\overline{\mathit{ev}}}{\sigma^*}{e^*}$ is authorized by the initial capability context $C$.
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+By structural induction on the typing derivation $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$ and inversion on the small-step transition $\step{\sigma}{e}{\mathit{ev}}{\sigma'}{e'}$. Non-effectful steps emit $\kw{none}$, trivially authorized. For \textsc{E-Attenuate}, $\caple$-transitivity guarantees the newly pushed capability is still bounded by $C$. For \textsc{E-NetGet}, \textsc{E-FsWrite}, and \textsc{E-Infer}, inversion yields a capability $c_i \in C$ whose static scope authorizes the step, and $\sigma \models_{\mathrm{cap}} C$ ensures the runtime scope is at most $C(c_i)$. Multi-step safety follows immediately from Lemma~\ref{lem:preservation}.
+\end{proof}
+
+\begin{theorem}[Taint Non-Interference]
+\label{thm:taint-ni}
+If $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$, $\sigma \models_{\mathrm{cap}} C$, and $\step{\sigma}{e}{\kw{fsWrite}(d, \tau_v)}{\sigma'}{e'}$, then $\tau_v = \Trusted$. Consequently, no $\Untrusted$ value originating from $\eff{Net}$ or $\eff{Infer}$ can reach a sensitive sink (\texttt{fs-write}, \texttt{net-post}) without passing through an explicit \texttt{Sanitizer} boundary.
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+By structural induction on the step derivation $\step{\sigma}{e}{\kw{fsWrite}(d, \tau_v)}{\sigma'}{e'}$ together with inversion on the typing derivation. In the base case \textsc{E-FsWrite}, the payload is a value $s^{\tau_v}$; inversion on \textsc{T-FsWrite} requires $\hastype{\Gamma}{C}{pc}{s^{\tau_v}}{\ty{Str}@\Trusted}{E_s}$, and inversion on \textsc{T-Val} forces $\tau_v = \Trusted$. In all congruence steps (\textsc{E-Let}, \textsc{E-If}, \textsc{E-Sanitize}, etc.), the inductive hypothesis applies directly to the sub-expression emitting $\kw{fsWrite}(d, \tau_v)$. Multi-step non-interference follows by induction using Lemma~\ref{lem:preservation}.
+\end{proof}

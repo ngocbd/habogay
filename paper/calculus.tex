@@ -1,0 +1,134 @@
+\section{Core Calculus $\lhbg$}
+\label{sec:calculus}
+
+We formalize the core of \hbg{} as a call-by-value, De Bruijn--indexed calculus $\lhbg$ equipped with algebraic effects, one-shot delimited continuations, scoped object capabilities, and taint-tagged runtime values.
+
+\subsection{Syntax}
+
+\begin{figure}[t]
+\centering
+\small
+\[
+\begin{array}{rcl}
+\tau \in \mathcal{L} &::=& \Trusted \mid \Untrusted \\
+\varepsilon \in \mathsf{Eff} &::=& \eff{Net} \mid \eff{Fs} \mid \eff{Clock} \mid \eff{HumanApproval} \mid \eff{Infer} \\
+E &::=& \{ \varepsilon_1, \dots, \varepsilon_k \} \subseteq \mathsf{Eff} \\[4pt]
+T &::=& \ty{Unit} \mid \ty{Bool} \mid \ty{Int} \mid \ty{Str} \mid \ty{Record}(\overline{f : T}) \\
+  &\mid& (\overline{T@\tau};\; \overline{c}) \xrightarrow{E} T@\tau \\[4pt]
+c \in \mathsf{Cap} &::=& \capty{NetCap}\langle h, M \rangle \mid \capty{FsCap}\langle d, m \rangle \\
+  &\mid& \capty{LlmCap}\langle N \rangle \mid \capty{ClockCap} \mid \capty{ApprovalCap}\langle ch \rangle \\[4pt]
+v &::=& \kw{unit}^\tau \mid b^\tau \mid n^\tau \mid s^\tau \mid \kw{rec}(\overline{f=v})^\tau \\
+  &\mid& \kw{clo}(\rho, e) \mid \kappa \\[4pt]
+e &::=& v \mid \kw{var}(i) \mid \kw{let}\; e_1\; \kw{in}\; e_2 \mid \kw{if}\; e_1\; e_2\; e_3 \\
+  &\mid& \lambda.\; e \mid \kw{fix}\; e \mid e_1\; e_2 \mid e_1 \oplus e_2 \\
+  &\mid& \kw{attenuate}\; c_i\; c' \;\kw{in}\; e \mid \kw{sanitize}_p(e) \\
+  &\mid& \kw{perform}\; \varepsilon.\kw{op}(c_i, \overline{e}) \\
+  &\mid& \kw{handle}\; e\; \kw{with}\; \{ \kw{ret} \mapsto e_r;\; \overline{\varepsilon.\kw{op} \mapsto e_h} \} \\
+  &\mid& \kw{resume}\; k\; e
+\end{array}
+\]
+\caption{Abstract syntax of $\lhbg$ using De Bruijn indices $i \in \mathbb{N}$ for lexical variables and capability indices $c_i$.}
+\label{fig:syntax}
+\end{figure}
+
+Figure~\ref{fig:syntax} presents the abstract syntax of $\lhbg$. Every runtime value $v$ carries an explicit taint tag $\tau \in \{\Trusted, \Untrusted\}$ so that dynamic taint provenance can be directly related to static typing in our soundness proofs. Expressions use De Bruijn indices $\kw{var}(i)$ matching the content-addressed IR (`docs/01_ca_ir_spec.md`).
+
+\subsection{Operational Semantics}
+
+Runtime configurations have the form $\langle \sigma, e \rangle$, where the state $\sigma = (\Sigma_{\text{cap}}, \Sigma_{\text{store}}, \Sigma_{\text{cont}})$ comprises:
+\begin{itemize}
+  \item $\Sigma_{\text{cap}}$: an immutable map of active capability tokens (each carrying its scope $c \in \mathsf{Cap}$ and, for $\capty{LlmCap}$, remaining token budget);
+  \item $\Sigma_{\text{store}}$: abstract external state (filesystem map, network oracle, clock);
+  \item $\Sigma_{\text{cont}}$: a store mapping one-shot continuation handles $\kappa$ to $(\mathcal{E}, H, \mathit{used} \in \mathbb{B})$.
+\end{itemize}
+
+Each reduction step emits an observable audit trace event $\mathit{ev} \in \mathsf{TraceEvent}$:
+\[
+\begin{array}{rcl}
+\mathit{ev} &::=& \kw{none} \mid \kw{net}(h, \mathit{method}) \mid \kw{fsWrite}(d, \tau) \\
+            &\mid& \kw{fsRead}(d) \mid \kw{infer}(N) \mid \kw{sanitize}(p) \\
+            &\mid& \kw{suspend}(\mathit{ch}, \mathit{hash}).
+\end{array}
+\]
+
+Evaluation contexts $\mathcal{E}$ enforce deterministic left-to-right call-by-value order:
+\[
+\begin{array}{rcl}
+\mathcal{E} &::=& [\cdot] \mid \kw{let}\; \mathcal{E}\; \kw{in}\; e \mid \kw{if}\; \mathcal{E}\; e_1\; e_2 \mid \mathcal{E}\; e \mid v\; \mathcal{E} \\
+  &\mid& \mathcal{E} \oplus e \mid v \oplus \mathcal{E} \mid \kw{sanitize}_p(\mathcal{E}) \\
+  &\mid& \kw{perform}\; \varepsilon.\kw{op}(c_i, \overline{v}, \mathcal{E}, \overline{e}) \mid \kw{resume}\; k\; \mathcal{E}.
+\end{array}
+\]
+Note that $\mathcal{E}$ does \emph{not} cross a $\kw{handle}$ boundary; we write $\mathcal{F}$ for deep contexts that may contain $\kw{handle}\; \mathcal{F}\; \kw{with}\; H$.
+
+\begin{figure}[t]
+\centering
+\small
+\begin{gather*}
+\irule{E-Let}{
+}{
+  \step{\sigma}{\kw{let}\; v\; \kw{in}\; e}{\kw{none}}{\sigma}{e[0 \mapsto v]}
+}
+\\[6pt]
+\irule{E-BinOp}{
+  v = \llbracket v_1 \oplus v_2 \rrbracket \qquad \tau = \tau_1 \tjoin \tau_2
+}{
+  \step{\sigma}{v_1^{\tau_1} \oplus v_2^{\tau_2}}{\kw{none}}{\sigma}{v^{\tau}}
+}
+\\[6pt]
+\irule{E-Sanitize}{
+  v' = \mathsf{ApplyPolicy}_p(v)
+}{
+  \step{\sigma}{\kw{sanitize}_p(v^\tau)}{\kw{sanitize}(p)}{\sigma}{(v')^{\Trusted}}
+}
+\\[6pt]
+\irule{E-Attenuate}{
+  c' \caple \Sigma_{\text{cap}}(c_i) \qquad \sigma' = \sigma[\Sigma_{\text{cap}} \mapsto c' :: \Sigma_{\text{cap}}]
+}{
+  \step{\sigma}{\kw{attenuate}\; c_i\; c'\; \kw{in}\; e}{\kw{none}}{\sigma'}{e}
+}
+\\[6pt]
+\irule{E-NetGet}{
+  \Sigma_{\text{cap}}(c_i) = \capty{NetCap}\langle h, M \rangle \quad \kw{hostMatch}(\kw{host}(u), h) \quad \texttt{"GET"} \in M
+}{
+  \step{\sigma}{\kw{perform}\; \eff{Net}.\kw{net\text{-}get}(c_i, u^{\tau})}{\kw{net}(\kw{host}(u), \texttt{"GET"})}{\sigma}{s^{\Untrusted}}
+}
+\\[6pt]
+\irule{E-FsWrite}{
+  \Sigma_{\text{cap}}(c_i) = \capty{FsCap}\langle d, m \rangle \quad \kw{dirSubpath}(p, d) \quad \texttt{"w"} \in m
+}{
+  \step{\sigma}{\kw{perform}\; \eff{Fs}.\kw{fs\text{-}write}(c_i, p^{\tau_p}, s^{\tau_s})}{\kw{fsWrite}(p, \tau_s)}{\sigma[p \mapsto s]}{\kw{unit}^{\Trusted}}
+}
+\\[6pt]
+\irule{E-Infer}{
+  \Sigma_{\text{cap}}(c_i) = \capty{LlmCap}\langle N \rangle \quad k \le N \quad v \models T
+}{
+  \step{\sigma}{\kw{perform}\; \eff{Infer}.\kw{infer}(c_i, T, q^{\Trusted}, x^{\tau})}{\kw{infer}(k)}{\sigma[c_i \mapsto N-k]}{v^{\Untrusted}}
+}
+\\[6pt]
+\irule{E-HandleRet}{
+}{
+  \step{\sigma}{\kw{handle}\; v\; \kw{with}\; \{ \kw{ret} \mapsto e_r; \overline{h} \}}{\kw{none}}{\sigma}{e_r[0 \mapsto v]}
+}
+\\[6pt]
+\irule{E-HandleOp}{
+  (\varepsilon.\kw{op} \mapsto e_h) \in H \qquad \kappa \text{ fresh}, \quad \sigma' = \sigma[\kappa \mapsto (\mathcal{E}, H, \kw{false})]
+}{
+  \step{\sigma}{\kw{handle}\; \mathcal{E}[\kw{perform}\; \varepsilon.\kw{op}(c_i, v)]\; \kw{with}\; H}{\kw{none}}{\sigma'}{e_h[1 \mapsto v, 0 \mapsto \kappa]}
+}
+\\[6pt]
+\irule{E-Resume}{
+  \Sigma_{\text{cont}}(\kappa) = (\mathcal{E}, H, \kw{false}) \qquad \sigma' = \sigma[\kappa \mapsto (\mathcal{E}, H, \kw{true})]
+}{
+  \step{\sigma}{\kw{resume}\; \kappa\; v}{\kw{none}}{\sigma'}{\kw{handle}\; \mathcal{E}[v]\; \kw{with}\; H}
+}
+\end{gather*}
+\caption{Selected small-step operational semantics rules for $\lhbg$.}
+\label{fig:opsem}
+\end{figure}
+
+Figure~\ref{fig:opsem} lists the key small-step transition rules. Notice two foundational properties:
+\begin{enumerate}
+  \item \textbf{One-Shot Continuation Discipline (\textsc{E-Resume}):} Resuming $\kappa$ flips its $\mathit{used}$ flag from $\kw{false}$ to $\kw{true}$; any subsequent resume is stuck (trapped as \texttt{E\_CONTINUATION\_AFFINE\_VIOLATION} in the runtime).
+  \item \textbf{Trace Visibility of Taint and Scope:} Rule \textsc{E-FsWrite} records the actual runtime taint $\tau_s$ of the written payload in $\kw{fsWrite}(p, \tau_s)$, and \textsc{E-NetGet} records the contacted host in $\kw{net}(\kw{host}(u), \texttt{"GET"})$, allowing our security theorems in Section~\ref{sec:typesystem} to quantify directly over observable execution traces.
+\end{enumerate}

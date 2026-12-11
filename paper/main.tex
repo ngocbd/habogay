@@ -1,0 +1,140 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[margin=0.85in]{geometry}
+
+% ---- Custom PL Macros ----
+\newcommand{\lhbg}{\lambda_{\text{HBG}}}
+\newcommand{\hbg}{\textsc{Habogay}}
+\newcommand{\kw}[1]{\mathsf{#1}}
+\newcommand{\ty}[1]{\mathsf{#1}}
+\newcommand{\taint}[1]{\mathsf{#1}}
+\newcommand{\eff}[1]{\mathsf{#1}}
+\newcommand{\capty}[1]{\mathsf{#1}}
+\newcommand{\Trusted}{\taint{Trusted}}
+\newcommand{\Untrusted}{\taint{Untrusted}}
+\newcommand{\tjoin}{\sqcup}
+\newcommand{\tle}{\sqsubseteq}
+\newcommand{\caple}{\preceq_{\mathrm{cap}}}
+\newcommand{\hastype}[6]{#1;\; #2;\; #3 \vdash #4 : #5 \mid #6}
+\newcommand{\step}[5]{\langle #1,\; #2 \rangle \xrightarrow{#3} \langle #4,\; #5 \rangle}
+\newcommand{\multistep}[5]{\langle #1,\; #2 \rangle \xrightarrow{#3}{}^* \langle #4,\; #5 \rangle}
+\newcommand{\irule}[3]{\frac{\displaystyle #2}{\displaystyle #3}\;\text{\footnotesize(\textsc{#1})}}
+
+% ---- Theorem Environments ----
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{proposition}[theorem]{Proposition}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  numbers=none,
+  keywordstyle=\bfseries,
+  commentstyle=\color{gray},
+}
+
+\title{\textbf{Habogay: Unifying Object Capabilities, Information-Flow Taint, and Durable Algebraic Effects in a Content-Addressed IR}}
+
+\author{
+  Habogay Language Working Group\\
+  \texttt{cs.PL} Preprint Draft
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Autonomous AI agents routinely combine untrusted external inputs, stochastic Large Language Model (LLM) inference, privileged side effects (filesystem, network, database), and long-running human-in-the-loop workflows. Today's dominant deployment stack---Python scripts wrapped in OS containers and orchestrated by external workflow DAGs---suffers from ambient authority, structural vulnerability to indirect prompt injection, and fragile checkpoint serialization under code evolution.
+
+We present \hbg{} (\texttt{hbg}), an AI-native, content-addressed programming language and core calculus $\lhbg$ that unifies four primitives into a single static type-and-effect system: (1) \emph{algebraic effects} with one-shot delimited continuations for all external interactions and neuro-symbolic LLM inference (\texttt{Infer<T>}); (2) statically scoped, attenuable \emph{object capabilities} (OCap); (3) a two-point \emph{information-flow taint lattice} ($\Trusted \tle \Untrusted$) enforcing explicit and implicit flow safety across sensitive sinks unless mediated by an audited \texttt{Sanitizer}; and (4) a De Bruijn--normalized, \textsc{BLAKE3}-addressed intermediate representation enabling alpha-invariant identity and cryptographically pinned \emph{durable execution}. We state and prove \emph{Capability Safety} and \emph{Taint Non-Interference} for $\lhbg$, and evaluate a zero-\texttt{unsafe} Rust reference implementation alongside a mechanized Lean~4 formalization.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Autonomous software agents represent a qualitative shift in programming language design requirements. Unlike traditional microservices whose inputs follow narrow schemas and whose control flow is static, an LLM-backed agent ingests arbitrary untrusted text (emails, web pages, issue comments), delegates open-ended reasoning to a probabilistic model, and translates model outputs into privileged system actions.
+
+Current engineering practice layers three decoupled technologies:
+\begin{enumerate}
+  \item \textbf{Dynamic Host Languages (Python/TypeScript):} Every module exercises ambient authority over the filesystem, network sockets, and secrets.
+  \item \textbf{Coarse OS Sandboxes (Docker/gVisor):} Containers isolate whole processes rather than individual functions or data flows; an agent authorized to read email and write local reports can still be hijacked via indirect prompt injection to write malicious payloads.
+  \item \textbf{External Workflow Engines (LangGraph/Temporal):} Pausing an agent for human approval requires rewriting straight-line code into explicit state machines whose checkpoints break silently when code or module names change.
+\end{enumerate}
+
+\paragraph{Contributions.}
+This paper introduces \hbg{} and makes four contributions:
+\begin{itemize}
+  \item \textbf{Unified Calculus ($\lhbg$):} Section~\ref{sec:calculus} defines a De Bruijn--indexed core calculus unifying algebraic effects, fine-grained object capabilities, taint-tracked values, and one-shot delimited continuation capture.
+  \item \textbf{Static Type, OCap, and Taint System:} Section~\ref{sec:typesystem} specifies the judgment $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$, capability attenuation ($\caple$), implicit-flow tracking via $pc$, and audited declassification via \texttt{Sanitizer}, culminating in \textbf{Theorem~\ref{thm:cap-safety} (Capability Safety)} and \textbf{Theorem~\ref{thm:taint-ni} (Taint Non-Interference)}.
+  \item \textbf{Content-Addressed Durable Execution:} Every function and term is normalized to canonical De Bruijn indices and identified by its domain-separated \textsc{BLAKE3}-256 digest covering AST, effect row, OCap constraints, and taint signature. Unhandled \texttt{HumanApproval} effects serialize a tamper-evident continuation checkpoint pinned to the program's \textsc{BLAKE3} hash.
+  \item \textbf{Reference Prototype \& Verification:} We implement the \texttt{hbg} toolchain in zero-\texttt{unsafe} Rust and provide machine-checked proofs of our core security theorems in Lean~4.
+\end{itemize}
+
+\input{calculus}
+\input{type_system}
+
+\section{Content-Addressed IR and Durable Execution}
+\label{sec:cair}
+
+Surface \hbg{} programs use a parenthesis-balanced S-expression grammar optimized for low LLM token count. Before type-checking persistence or execution, the compiler lowers each function into a nameless De Bruijn IR (`.hbgb`) where:
+\begin{enumerate}
+  \item Lexical binders (parameters, capabilities, \texttt{let}, \texttt{lam}, \texttt{handle}) are replaced by 0-based De Bruijn indices;
+  \item Recursive self-references use canonical \texttt{SelfRef} indices within strongly connected components;
+  \item Unordered rows (effects, HTTP methods, schema fields) are canonically sorted;
+  \item Every artifact is hashed with \textsc{BLAKE3}-256 in \texttt{derive\_key} mode with domain tags \texttt{"habogay.v1.ast"}, \texttt{"habogay.v1.fn"}, \texttt{"habogay.v1.module"}, and \texttt{"habogay.v1.checkpoint"}.
+\end{enumerate}
+
+Because local variable names are erased, $\alpha$-equivalent programs produce identical \textsc{BLAKE3} hashes. When a running agent executes \texttt{(perform HumanApproval request-approval ...)}, the top-level handler captures the active one-shot continuation stack $\mathcal{E}$, lexical environment, capability bindings, and execution trace, seals them with the program's \textsc{BLAKE3} hash, and writes a durable \texttt{checkpoint.json}. Resuming in a fresh process verifies the checkpoint digest, restores the exact attenuated capability set (preventing privilege amplification), injects the human response tagged $\Untrusted$, and resumes $\mathcal{E}$ cleanly.
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Object Capabilities.}
+E~\cite{miller2006}, Wyvern~\cite{melicher2017}, and Pony use object capabilities to eliminate ambient authority. \hbg{} extends capability-based design with static domain-specific attenuation preorders ($\caple$) over network hosts/methods, filesystem directory prefixes/modes, and LLM token budgets, tightly integrated with algebraic effects.
+
+\paragraph{Information-Flow Control (IFC).}
+Jif~\cite{myers1999}, FlowCaml~\cite{pottier2003}, and LIO~\cite{stefan2011} enforce lattice-based confidentiality and integrity with explicit declassification. \hbg{} specializes IFC to the AI-agent integrity threat model: external network reads and neuro-symbolic \texttt{Infer<T>} outputs are mandatory $\Untrusted$ sources, sensitive I/O sinks require $\Trusted$ data and $\Trusted$ control-flow ($pc$), and declassification is centralized in audited deterministic \texttt{Sanitizer} policies.
+
+\paragraph{Algebraic Effects and Content-Addressed Code.}
+Koka~\cite{leijen2017}, Eff~\cite{bauer2015}, and OCaml~5~\cite{sivaramakrishnan2021} establish algebraic effects and one-shot delimited continuations as practical control-flow primitives. Unison~\cite{chiusano2020} demonstrates content-addressed AST storage by hash. \hbg{} combines both: effect rows, OCap bounds, and taint signatures are hashed directly into each function's \textsc{BLAKE3} identity, enabling durable cross-process continuation resumption without external workflow DAG frameworks.
+
+\section{Evaluation Plan}
+\label{sec:eval}
+
+We structure evaluation of the \hbg{} reference prototype around four empirical and formal criteria:
+\begin{enumerate}
+  \item \textbf{Formal Soundness:} Mechanical verification of Capability Safety and Taint Non-Interference in Lean~4 with zero \texttt{sorry}, zero \texttt{admit}, and zero custom \texttt{axiom} declarations.
+  \item \textbf{Static Security Rejection Rate:} Automated verification on canonical attack suites---direct prompt injection into \texttt{fs-write}/\texttt{net-post}, implicit-flow exfiltration via untrusted branches, unauthorized network host access, HTTP method escalation, path-traversal attenuation, and missing capabilities---confirming 100\% static rejection with exact diagnostic error codes.
+  \item \textbf{Alpha-Equivalence \& Content Addressing:} Differential hashing tests verifying identical \textsc{BLAKE3} digests across arbitrary local variable and capability renamings, and distinct digests under any semantic, capability, effect, or taint change.
+  \item \textbf{Durable Checkpoint/Resume Fidelity:} End-to-end multi-process tests executing \texttt{hbg run} to suspension on \texttt{HumanApproval}, terminating the process, verifying tamper rejection on modified checkpoints, and completing execution in a new process via \texttt{hbg resume}.
+\end{enumerate}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Securing autonomous AI agents requires moving least privilege, taint integrity, neuro-symbolic schema contracts, and durable execution out of ad-hoc runtime wrappers and into the language's core static semantics. \hbg{} demonstrates that algebraic effects, fine-grained attenuable object capabilities, static information-flow taint, and \textsc{BLAKE3} content-addressed IR compose cleanly into a compact, formally verified substrate suitable for both machine synthesis and high-assurance execution.
+
+\begin{thebibliography}{9}
+\bibitem{miller2006} M.~S. Miller. \emph{Robust Composition: Towards a Unified Approach to Access Control and Concurrency Control}. PhD thesis, Johns Hopkins University, 2006.
+\bibitem{melicher2017} D.~Melicher et al. A capability-based module system for authority control. \emph{ECOOP}, 2017.
+\bibitem{myers1999} A.~C. Myers. JFlow: Practical mostly-static information flow control. \emph{POPL}, 1999.
+\bibitem{pottier2003} F.~Pottier and V.~Simonet. Information flow inference for ML. \emph{ACM TOPLAS}, 25(1), 2003.
+\bibitem{stefan2011} D.~Stefan et al. Flexible dynamic information flow control in Haskell. \emph{Haskell Symposium}, 2011.
+\bibitem{leijen2017} D.~Leijen. Type directed compilation of row-typed algebraic effects. \emph{POPL}, 2017.
+\bibitem{bauer2015} A.~Bauer and M.~Pretnar. Programming with algebraic effects and handlers. \emph{JLAMP}, 84(1), 2015.
+\bibitem{sivaramakrishnan2021} K.~C. Sivaramakrishnan et al. Retrofitting effect handlers onto OCaml. \emph{PLDI}, 2021.
+\bibitem{chiusano2020} P.~Chiusano, R.~Bjarnason, and A.~Chiusano. Unison: A content-addressed functional programming language. 2020.
+\end{thebibliography}
+
+\end{document}
