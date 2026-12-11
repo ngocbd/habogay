@@ -1,0 +1,24 @@
+# Rust
+/target/
+**/target/
+Cargo.lock
+
+# Lean 4
+paper/proofs/.lake/
+paper/proofs/lake-manifest.json
+
+# LaTeX
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.toc
+paper/*.bbl
+paper/*.blg
+paper/*.fls
+paper/*.fdb_latexmk
+paper/*.synctex.gz
+
+# Runtime artifacts
+*.hbgb
+checkpoint*.json
+/tmp/
