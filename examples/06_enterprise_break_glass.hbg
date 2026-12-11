@@ -1,0 +1,21 @@
+; Example 06: Enterprise Break-Glass Emergency Bypass Workflow
+; Demonstrates:
+;   1. Agent A1 queries global company intelligence `Atlas` over MCP (`policy.query`)
+;   2. Under an urgent P0 incident, A1 invokes `BreakGlassCap` instead of blocking on HumanApproval
+;   3. BreakGlass executes immediately while emitting an immutable, BLAKE3-pinned compliance audit event
+;      to `compliance` and decrementing remaining break-glass uses (max-uses = 1)
+
+(module enterprise_break_glass
+  (fn main
+    (params)
+    (caps
+      (atlas   (McpCap :server "atlas" :tools ("policy.query") :clearance "dept-a"))
+      (bg      (BreakGlassCap :scope "erp.po" :audit-channel "compliance" :max-uses 1))
+      (dept-fs (FsCap :dir "/tmp/out/dept-a" :mode "w")))
+    (eff Mcp BreakGlass Fs)
+    (ret Str@Trusted)
+    (let ((policy-note  (perform Mcp mcp-call atlas "policy.query" "Emergency P0 override rules for erp.po"))
+          (clean-note   (sanitize :policy "strict-text" policy-note))
+          (bypass-ok    (perform BreakGlass break-glass bg "erp.po" "P0 production incident: emergency vendor failover" clean-note))
+          (log-written  (perform Fs fs-write dept-fs "/tmp/out/dept-a/emergency_po.log" clean-note)))
+      "EMERGENCY_BYPASS_EXECUTED_AND_AUDITED")))

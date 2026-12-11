@@ -105,6 +105,32 @@ fn encode_cap_type(buf: &mut Vec<u8>, cap: &CapType) {
             buf.push(0x05);
             push_str(buf, channel);
         }
+        CapType::McpCap {
+            server,
+            tools,
+            clearance,
+        } => {
+            buf.push(0x06);
+            push_str(buf, server);
+            let mut sorted_tools = tools.clone();
+            sorted_tools.sort();
+            sorted_tools.dedup();
+            push_u32(buf, sorted_tools.len() as u32);
+            for t in sorted_tools {
+                push_str(buf, &t);
+            }
+            push_str(buf, clearance);
+        }
+        CapType::BreakGlassCap {
+            scope,
+            audit_channel,
+            max_uses,
+        } => {
+            buf.push(0x07);
+            push_str(buf, scope);
+            push_str(buf, audit_channel);
+            push_u64(buf, *max_uses);
+        }
     }
 }
 
@@ -328,6 +354,16 @@ impl<'a> Normalizer<'a> {
                 encode_base_type(buf, schema);
                 self.encode_expr(buf, prompt);
                 self.encode_expr(buf, input);
+            }
+            Expr::PerformCapGrant {
+                approval_cap,
+                requested_cap,
+                reason,
+            } => {
+                buf.push(0x36);
+                self.encode_var_ref(buf, approval_cap);
+                encode_cap_type(buf, requested_cap);
+                self.encode_expr(buf, reason);
             }
             Expr::Handle {
                 body,

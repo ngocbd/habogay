@@ -1,0 +1,19 @@
+{
+  "name": "@habogay/bun",
+  "version": "0.1.0",
+  "description": "BunJS SDK and NDJSON Host Effect Bridge for the Habogay (hbg) verifiable enterprise agent runtime.",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "bun": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "test": "bun test"
+  },
+  "license": "MIT"
+}

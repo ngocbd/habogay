@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use hbg::bridge::{HostBridge, LocalMockBridge, StdioHostBridge};
 use hbg::check::check_module;
-use hbg::eval::{resume_checkpoint, run_module, EvalOutcome};
+use hbg::eval::{resume_checkpoint_with_bridge, run_module_with_bridge, EvalOutcome};
 use hbg::hash::hash_module;
 use hbg::parser::parse_module;
 
@@ -40,6 +41,9 @@ enum Commands {
         /// Path where durable checkpoint JSON is written upon suspension
         #[arg(long, default_value = "checkpoint.json")]
         checkpoint: PathBuf,
+        /// Enable NDJSON stdio Host Effect Bridge (for BunJS / external MCP & LLM handlers)
+        #[arg(long, default_value_t = false)]
+        host_bridge: bool,
     },
     /// Resume a suspended durable checkpoint with an approval payload
     Resume {
@@ -48,11 +52,52 @@ enum Commands {
         /// Payload to inject into the suspended HumanApproval continuation
         #[arg(long)]
         input: String,
+        /// Enable NDJSON stdio Host Effect Bridge (for BunJS / external MCP & LLM handlers)
+        #[arg(long, default_value_t = false)]
+        host_bridge: bool,
     },
 }
 
 fn load_source(path: &PathBuf) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))
+}
+
+fn outcome_to_json(outcome: &EvalOutcome) -> serde_json::Value {
+    match outcome {
+        EvalOutcome::Completed {
+            program_hash,
+            value,
+            trace,
+        } => serde_json::json!({
+            "status": "completed",
+            "program_hash": program_hash,
+            "value": value,
+            "trace": trace,
+        }),
+        EvalOutcome::Suspended {
+            checkpoint_path,
+            checkpoint,
+        } => serde_json::json!({
+            "status": "suspended",
+            "program_hash": checkpoint.payload.program_hash,
+            "checkpoint_hash": checkpoint.checkpoint_hash,
+            "checkpoint_path": checkpoint_path,
+            "suspended_effect": checkpoint.payload.suspended_effect,
+            "trace": checkpoint.payload.trace,
+        }),
+    }
+}
+
+fn emit_json(val: &serde_json::Value, ndjson: bool) {
+    if ndjson {
+        let wrapped = serde_json::json!({
+            "type": "result",
+            "outcome": val,
+        });
+        println!("{}", serde_json::to_string(&wrapped).unwrap());
+    } else {
+        println!("{}", serde_json::to_string_pretty(val).unwrap());
+    }
 }
 
 fn main() -> ExitCode {
@@ -109,7 +154,11 @@ fn main() -> ExitCode {
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             ExitCode::SUCCESS
         }
-        Commands::Run { file, checkpoint } => {
+        Commands::Run {
+            file,
+            checkpoint,
+            host_bridge,
+        } => {
             let src = match load_source(&file) {
                 Ok(s) => s,
                 Err(e) => {
@@ -120,41 +169,23 @@ fn main() -> ExitCode {
             let module = match parse_module(&src) {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!("{e}");
+                    let out = serde_json::json!({
+                        "status": "error",
+                        "code": "E_PARSE_ERROR",
+                        "message": e.to_string(),
+                    });
+                    emit_json(&out, host_bridge);
                     return ExitCode::FAILURE;
                 }
             };
-            match run_module(&module, Some(&checkpoint)) {
+            let mut local = LocalMockBridge;
+            let mut stdio = StdioHostBridge::new();
+            let bridge: &mut dyn HostBridge = if host_bridge { &mut stdio } else { &mut local };
+
+            match run_module_with_bridge(&module, Some(&checkpoint), bridge) {
                 Ok(outcome) => {
-                    match &outcome {
-                        EvalOutcome::Completed {
-                            program_hash,
-                            value,
-                            trace,
-                        } => {
-                            let out = serde_json::json!({
-                                "status": "completed",
-                                "program_hash": program_hash,
-                                "value": value,
-                                "trace": trace,
-                            });
-                            println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                        }
-                        EvalOutcome::Suspended {
-                            checkpoint_path,
-                            checkpoint,
-                        } => {
-                            let out = serde_json::json!({
-                                "status": "suspended",
-                                "program_hash": checkpoint.payload.program_hash,
-                                "checkpoint_hash": checkpoint.checkpoint_hash,
-                                "checkpoint_path": checkpoint_path,
-                                "suspended_effect": checkpoint.payload.suspended_effect,
-                                "trace": checkpoint.payload.trace,
-                            });
-                            println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                        }
-                    }
+                    let out = outcome_to_json(&outcome);
+                    emit_json(&out, host_bridge);
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -163,52 +194,36 @@ fn main() -> ExitCode {
                         "code": e.code,
                         "message": e.message,
                     });
-                    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    emit_json(&out, host_bridge);
                     ExitCode::FAILURE
                 }
             }
         }
-        Commands::Resume { checkpoint, input } => match resume_checkpoint(&checkpoint, &input) {
-            Ok(outcome) => {
-                match outcome {
-                    EvalOutcome::Completed {
-                        program_hash,
-                        value,
-                        trace,
-                    } => {
-                        let out = serde_json::json!({
-                            "status": "completed",
-                            "program_hash": program_hash,
-                            "value": value,
-                            "trace": trace,
-                        });
-                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                    }
-                    EvalOutcome::Suspended {
-                        checkpoint_path,
-                        checkpoint,
-                    } => {
-                        let out = serde_json::json!({
-                            "status": "suspended",
-                            "program_hash": checkpoint.payload.program_hash,
-                            "checkpoint_hash": checkpoint.checkpoint_hash,
-                            "checkpoint_path": checkpoint_path,
-                            "suspended_effect": checkpoint.payload.suspended_effect,
-                        });
-                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                    }
+        Commands::Resume {
+            checkpoint,
+            input,
+            host_bridge,
+        } => {
+            let mut local = LocalMockBridge;
+            let mut stdio = StdioHostBridge::new();
+            let bridge: &mut dyn HostBridge = if host_bridge { &mut stdio } else { &mut local };
+
+            match resume_checkpoint_with_bridge(&checkpoint, &input, bridge) {
+                Ok(outcome) => {
+                    let out = outcome_to_json(&outcome);
+                    emit_json(&out, host_bridge);
+                    ExitCode::SUCCESS
                 }
-                ExitCode::SUCCESS
+                Err(e) => {
+                    let out = serde_json::json!({
+                        "status": "error",
+                        "code": e.code,
+                        "message": e.message,
+                    });
+                    emit_json(&out, host_bridge);
+                    ExitCode::FAILURE
+                }
             }
-            Err(e) => {
-                let out = serde_json::json!({
-                    "status": "error",
-                    "code": e.code,
-                    "message": e.message,
-                });
-                println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                ExitCode::FAILURE
-            }
-        },
+        }
     }
 }

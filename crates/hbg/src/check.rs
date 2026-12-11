@@ -118,6 +118,14 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
+            if let CapType::BreakGlassCap { max_uses, .. } = c.cap {
+                if max_uses == 0 {
+                    self.emit(
+                        "E_CAP_SCOPE_VIOLATION",
+                        format!("BreakGlassCap '{}' must have max-uses > 0", c.name),
+                    );
+                }
+            }
             env.insert(c.name.clone(), Binding::Cap(c.cap.clone()));
         }
 
@@ -292,19 +300,64 @@ impl<'a> Checker<'a> {
                 let mut local_env = env.clone();
                 let mut effs = BTreeSet::new();
                 for (name, rhs) in bindings {
-                    if let Expr::Attenuate { cap_var, target } = rhs {
-                        let new_cap = self.check_attenuate(cap_var, target, &local_env)?;
-                        local_env.insert(name.clone(), Binding::Cap(new_cap));
-                    } else {
-                        let (rhs_ty, rhs_effs) =
-                            self.check_expr(rhs, &local_env, pc, allowed_effs)?;
-                        effs.extend(rhs_effs);
-                        local_env.insert(name.clone(), Binding::Val(rhs_ty));
+                    match rhs {
+                        Expr::Attenuate { cap_var, target } => {
+                            let new_cap = self.check_attenuate(cap_var, target, &local_env)?;
+                            local_env.insert(name.clone(), Binding::Cap(new_cap));
+                        }
+                        Expr::PerformCapGrant {
+                            approval_cap,
+                            requested_cap,
+                            reason,
+                        } => {
+                            self.require_eff(Eff::HumanApproval, allowed_effs);
+                            self.require_trusted_pc(pc, "request-cap-grant");
+                            let cap = self.lookup_cap(&Expr::Var(approval_cap.clone()), &local_env)?;
+                            if !matches!(cap, CapType::ApprovalCap { .. }) {
+                                self.emit(
+                                    "E_CAP_MISSING",
+                                    "request-cap-grant requires ApprovalCap",
+                                );
+                                return None;
+                            }
+                            let (reason_ty, re) =
+                                self.check_expr(reason, &local_env, pc, allowed_effs)?;
+                            effs.extend(re);
+                            if reason_ty.base != BaseType::Str {
+                                self.emit(
+                                    "E_TYPE_MISMATCH",
+                                    "request-cap-grant reason must be Str",
+                                );
+                                return None;
+                            }
+                            if reason_ty.taint != Taint::Trusted {
+                                self.emit(
+                                    "E_TAINT_SINK_VIOLATION",
+                                    "request-cap-grant reason must be Trusted (sanitize first)",
+                                );
+                                return None;
+                            }
+                            effs.insert(Eff::HumanApproval);
+                            local_env.insert(name.clone(), Binding::Cap(requested_cap.clone()));
+                        }
+                        _ => {
+                            let (rhs_ty, rhs_effs) =
+                                self.check_expr(rhs, &local_env, pc, allowed_effs)?;
+                            effs.extend(rhs_effs);
+                            local_env.insert(name.clone(), Binding::Val(rhs_ty));
+                        }
                     }
                 }
                 let (body_ty, body_effs) = self.check_expr(body, &local_env, pc, allowed_effs)?;
                 effs.extend(body_effs);
                 Some((body_ty, effs))
+            }
+            Expr::PerformCapGrant { .. } => {
+                self.emit(
+                    "E_TYPE_MISMATCH",
+                    "(perform HumanApproval request-cap-grant ...) must be bound in (let ...)",
+                );
+                None
             }
             Expr::Attenuate { cap_var, target } => {
                 self.check_attenuate(cap_var, target, env)?;
@@ -994,8 +1047,114 @@ impl<'a> Checker<'a> {
                         }
                         Some((TaintedType::untrusted(BaseType::Str), effs))
                     }
-                    EffOp::Infer => {
-                        self.emit("E_TYPE_MISMATCH", "Invalid infer syntax");
+                    EffOp::McpCall => {
+                        if args.len() != 3 {
+                            self.emit("E_TYPE_MISMATCH", "mcp-call expects (cap, tool, payload)");
+                            return None;
+                        }
+                        let CapType::McpCap {
+                            server,
+                            tools,
+                            clearance: _,
+                        } = cap
+                        else {
+                            self.emit("E_CAP_MISSING", "mcp-call requires McpCap");
+                            return None;
+                        };
+                        let (tool_ty, te) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        let (payload_ty, pe) = self.check_expr(&args[2], env, pc, allowed_effs)?;
+                        effs.extend(te);
+                        effs.extend(pe);
+                        if tool_ty.base != BaseType::Str || payload_ty.base != BaseType::Str {
+                            self.emit("E_TYPE_MISMATCH", "mcp-call tool and payload must be Str");
+                            return None;
+                        }
+                        if tool_ty.taint != Taint::Trusted {
+                            self.emit(
+                                "E_TAINT_SINK_VIOLATION",
+                                "mcp-call tool name must be Trusted (cannot be selected by untrusted data)",
+                            );
+                            return None;
+                        }
+                        if let Expr::Lit(Literal::Str(tool_name)) = &args[1] {
+                            if !tools.iter().any(|t| t == tool_name) {
+                                self.emit(
+                                    "E_CAP_SCOPE_VIOLATION",
+                                    format!(
+                                        "MCP tool '{tool_name}' is not allowed by McpCap(server=\"{server}\", tools={tools:?})"
+                                    ),
+                                );
+                                return None;
+                            }
+                        }
+                        Some((TaintedType::untrusted(BaseType::Str), effs))
+                    }
+                    EffOp::BreakGlass => {
+                        if args.len() != 4 {
+                            self.emit(
+                                "E_TYPE_MISMATCH",
+                                "break-glass expects (cap, scope, reason, summary)",
+                            );
+                            return None;
+                        }
+                        self.require_trusted_pc(pc, "break-glass");
+                        let CapType::BreakGlassCap {
+                            scope: allowed_scope,
+                            max_uses,
+                            ..
+                        } = cap
+                        else {
+                            self.emit("E_CAP_MISSING", "break-glass requires BreakGlassCap");
+                            return None;
+                        };
+                        if max_uses == 0 {
+                            self.emit(
+                                "E_BREAK_GLASS_EXHAUSTED",
+                                "BreakGlassCap has 0 remaining uses",
+                            );
+                            return None;
+                        }
+                        let (scope_ty, se) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        let (reason_ty, re) = self.check_expr(&args[2], env, pc, allowed_effs)?;
+                        let (summary_ty, sme) = self.check_expr(&args[3], env, pc, allowed_effs)?;
+                        effs.extend(se);
+                        effs.extend(re);
+                        effs.extend(sme);
+                        if scope_ty.base != BaseType::Str
+                            || reason_ty.base != BaseType::Str
+                            || summary_ty.base != BaseType::Str
+                        {
+                            self.emit(
+                                "E_TYPE_MISMATCH",
+                                "break-glass scope, reason, and summary must be Str",
+                            );
+                            return None;
+                        }
+                        if scope_ty.taint != Taint::Trusted
+                            || reason_ty.taint != Taint::Trusted
+                            || summary_ty.taint != Taint::Trusted
+                        {
+                            self.emit(
+                                "E_TAINT_SINK_VIOLATION",
+                                "break-glass scope, reason, and summary must all be Trusted",
+                            );
+                            return None;
+                        }
+                        if let Expr::Lit(Literal::Str(req_scope)) = &args[1] {
+                            if !scope_matches(req_scope, &allowed_scope) {
+                                self.emit(
+                                    "E_CAP_SCOPE_VIOLATION",
+                                    format!(
+                                        "Break-glass scope '{req_scope}' exceeds BreakGlassCap(scope=\"{allowed_scope}\")"
+                                    ),
+                                );
+                                return None;
+                            }
+                        }
+                        Some((TaintedType::trusted(BaseType::Bool), effs))
+                    }
+                    EffOp::Infer | EffOp::RequestCapGrant => {
+                        self.emit("E_TYPE_MISMATCH", "Invalid special perform syntax");
                         None
                     }
                 }
@@ -1047,13 +1206,17 @@ impl<'a> Checker<'a> {
                             TaintedType::trusted(BaseType::Unit),
                             TaintedType::trusted(BaseType::Int),
                         ),
-                        EffOp::RequestApproval => (
+                        EffOp::RequestApproval | EffOp::RequestCapGrant => (
                             TaintedType::trusted(BaseType::Str),
                             TaintedType::untrusted(BaseType::Str),
                         ),
-                        EffOp::Infer => (
+                        EffOp::Infer | EffOp::McpCall => (
                             TaintedType::untrusted(BaseType::Str),
                             TaintedType::untrusted(BaseType::Str),
+                        ),
+                        EffOp::BreakGlass => (
+                            TaintedType::trusted(BaseType::Str),
+                            TaintedType::trusted(BaseType::Bool),
                         ),
                     };
                     let mut h_env = env.clone();

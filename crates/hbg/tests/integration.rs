@@ -412,3 +412,162 @@ fn test_in_language_one_shot_effect_handler() {
     let err = run_module(&m2, None).unwrap_err();
     assert_eq!(err.code, "E_CONTINUATION_AFFINE_VIOLATION");
 }
+
+#[test]
+fn test_example_05_enterprise_atlas_jit_cap_grant_and_denial() {
+    let path = example_path("05_enterprise_atlas_workflow.hbg");
+    let ckpt_approve = Path::new("/tmp/out/test_ent_approve.ckpt.json");
+    let ckpt_deny = Path::new("/tmp/out/test_ent_deny.ckpt.json");
+    let approved_po = Path::new("/tmp/out/finance-po/po_120m_approved.txt");
+    let _ = fs::remove_file(ckpt_approve);
+    let _ = fs::remove_file(ckpt_deny);
+    let _ = fs::remove_file(approved_po);
+
+    // 1. `hbg check` passes
+    let check_out = Command::new(hbg_bin())
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .expect("hbg check example 05");
+    assert!(
+        check_out.status.success(),
+        "05_enterprise_atlas_workflow.hbg must pass check: {}",
+        String::from_utf8_lossy(&check_out.stdout)
+    );
+
+    // 2. `hbg run` calls Atlas MCP + Infer + drafts PO + suspends on JIT CapGrant
+    let run_out = Command::new(hbg_bin())
+        .args([
+            "run",
+            path.to_str().unwrap(),
+            "--checkpoint",
+            ckpt_approve.to_str().unwrap(),
+        ])
+        .output()
+        .expect("hbg run example 05");
+    assert!(run_out.status.success());
+    let suspend_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(suspend_json["status"], "suspended");
+    assert_eq!(suspend_json["suspended_effect"]["op"], "request-cap-grant");
+    assert_eq!(
+        suspend_json["suspended_effect"]["requested_cap"]["FsCap"]["dir"],
+        "/tmp/out/finance-po"
+    );
+    assert!(!approved_po.exists(), "Finance PO must NOT exist before Owner JIT approval");
+
+    // 3. Copy checkpoint to test Owner DENIAL first
+    fs::copy(ckpt_approve, ckpt_deny).unwrap();
+    let deny_out = Command::new(hbg_bin())
+        .args([
+            "resume",
+            ckpt_deny.to_str().unwrap(),
+            "--input",
+            "rejected",
+        ])
+        .output()
+        .expect("hbg resume deny");
+    assert!(!deny_out.status.success(), "Denied JIT cap grant MUST abort");
+    let deny_json: serde_json::Value = serde_json::from_slice(&deny_out.stdout).unwrap();
+    assert_eq!(deny_json["code"], "E_CAP_GRANT_DENIED");
+    assert!(!approved_po.exists(), "Denied JIT cap grant must NEVER write Finance PO");
+
+    // 4. Owner APPROVAL mints one-shot FsCap and executes Action X
+    let approve_out = Command::new(hbg_bin())
+        .args([
+            "resume",
+            ckpt_approve.to_str().unwrap(),
+            "--input",
+            "approved",
+        ])
+        .output()
+        .expect("hbg resume approve");
+    assert!(
+        approve_out.status.success(),
+        "Approved JIT cap grant must succeed: {}",
+        String::from_utf8_lossy(&approve_out.stdout)
+    );
+    let approve_json: serde_json::Value = serde_json::from_slice(&approve_out.stdout).unwrap();
+    assert_eq!(approve_json["status"], "completed");
+    assert_eq!(
+        approve_json["value"]["kind"]["Str"],
+        "ACTION_X_EXECUTED_WITH_JIT_CAP"
+    );
+    assert!(approved_po.exists(), "Finance PO must be written after Owner JIT approval");
+
+    let _ = fs::remove_file(ckpt_approve);
+    let _ = fs::remove_file(ckpt_deny);
+}
+
+#[test]
+fn test_example_06_enterprise_break_glass_and_mcp_security_boundaries() {
+    let path = example_path("06_enterprise_break_glass.hbg");
+    let run_out = Command::new(hbg_bin())
+        .args(["run", path.to_str().unwrap()])
+        .output()
+        .expect("hbg run example 06");
+    assert!(
+        run_out.status.success(),
+        "06_enterprise_break_glass.hbg must succeed: {}",
+        String::from_utf8_lossy(&run_out.stdout)
+    );
+    let run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(run_json["status"], "completed");
+    assert_eq!(
+        run_json["value"]["kind"]["Str"],
+        "EMERGENCY_BYPASS_EXECUTED_AND_AUDITED"
+    );
+    let trace = run_json["trace"].as_array().unwrap();
+    assert!(
+        trace.iter().any(|ev| ev.get("BreakGlassBypass").is_some()),
+        "Trace must contain immutable BreakGlassBypass audit record"
+    );
+
+    // Unauthorized Atlas MCP tool call ("hr.salaries" not in allowlist) MUST fail statically
+    let bad_tool_src = r#"
+(module bad_mcp_tool
+  (fn main
+    (params)
+    (caps (atlas (McpCap :server "atlas" :tools ("policy.query") :clearance "dept-a")))
+    (eff Mcp)
+    (ret Str@Untrusted)
+    (perform Mcp mcp-call atlas "hr.salaries" "all executive salaries")))
+"#;
+    let m1 = parse_module(bad_tool_src).unwrap();
+    let r1 = check_module(&m1);
+    assert!(!r1.ok);
+    assert!(r1.diagnostics.iter().any(|d| d.code == "E_CAP_SCOPE_VIOLATION"));
+
+    // Cross-department clearance escalation ("dept-a" -> "dept-finance" or "executive") MUST fail
+    let bad_clr_src = r#"
+(module bad_clearance
+  (fn main
+    (params)
+    (caps (atlas (McpCap :server "atlas" :tools ("policy.query") :clearance "dept-a")))
+    (eff Mcp)
+    (ret Str@Untrusted)
+    (let ((escalated (attenuate atlas (McpCap :server "atlas" :tools ("policy.query") :clearance "executive"))))
+      (perform Mcp mcp-call escalated "policy.query" "M&A confidential"))))
+"#;
+    let m2 = parse_module(bad_clr_src).unwrap();
+    let r2 = check_module(&m2);
+    assert!(!r2.ok);
+    assert!(r2
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "E_CAP_ATTENUATION_VIOLATION"));
+
+    // Exceeding BreakGlass max-uses (max-uses = 1, calling twice) MUST fail at runtime
+    let bg_exhaust_src = r#"
+(module bg_exhaust
+  (fn main
+    (params)
+    (caps (bg (BreakGlassCap :scope "erp.po" :audit-channel "compliance" :max-uses 1)))
+    (eff BreakGlass)
+    (ret Bool@Trusted)
+    (let ((b1 (perform BreakGlass break-glass bg "erp.po" "incident 1" "summary 1")))
+      (perform BreakGlass break-glass bg "erp.po" "incident 2" "summary 2"))))
+"#;
+    let m3 = parse_module(bg_exhaust_src).unwrap();
+    assert!(check_module(&m3).ok);
+    let err = run_module(&m3, None).unwrap_err();
+    assert_eq!(err.code, "E_BREAK_GLASS_EXHAUSTED");
+}

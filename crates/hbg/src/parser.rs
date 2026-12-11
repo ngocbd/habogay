@@ -496,6 +496,8 @@ fn parse_eff(sexpr: &SExpr) -> Result<Eff, ParseError> {
         "Clock" => Ok(Eff::Clock),
         "HumanApproval" => Ok(Eff::HumanApproval),
         "Infer" => Ok(Eff::Infer),
+        "Mcp" => Ok(Eff::Mcp),
+        "BreakGlass" => Ok(Eff::BreakGlass),
         other => Err(err_at(sexpr, format!("Unknown effect label '{other}'"))),
     }
 }
@@ -508,7 +510,10 @@ fn parse_eff_op(sexpr: &SExpr) -> Result<EffOp, ParseError> {
         "fs-write" => Ok(EffOp::FsWrite),
         "clock-now" => Ok(EffOp::ClockNow),
         "request-approval" => Ok(EffOp::RequestApproval),
+        "request-cap-grant" => Ok(EffOp::RequestCapGrant),
         "infer" => Ok(EffOp::Infer),
+        "mcp-call" => Ok(EffOp::McpCall),
+        "break-glass" => Ok(EffOp::BreakGlass),
         other => Err(err_at(sexpr, format!("Unknown effect operation '{other}'"))),
     }
 }
@@ -586,6 +591,55 @@ fn parse_cap_type(sexpr: &SExpr) -> Result<CapType, ParseError> {
             }
             Ok(CapType::ApprovalCap {
                 channel: expect_str(&items[2])?.to_string(),
+            })
+        }
+        "McpCap" => {
+            if items.len() != 7
+                || expect_atom(&items[1])? != ":server"
+                || expect_atom(&items[3])? != ":tools"
+                || expect_atom(&items[5])? != ":clearance"
+            {
+                return Err(err_at(
+                    sexpr,
+                    "Expected (McpCap :server \"...\" :tools (\"...\"+) :clearance \"...\")",
+                ));
+            }
+            let server = expect_str(&items[2])?.to_string();
+            let tool_items = expect_list(&items[4])?;
+            if tool_items.is_empty() {
+                return Err(err_at(&items[4], "McpCap :tools list cannot be empty"));
+            }
+            let mut tools = Vec::new();
+            for t in tool_items {
+                tools.push(expect_str(t)?.to_string());
+            }
+            let clearance = expect_str(&items[6])?.to_string();
+            Ok(CapType::McpCap {
+                server,
+                tools,
+                clearance,
+            })
+        }
+        "BreakGlassCap" => {
+            if items.len() != 7
+                || expect_atom(&items[1])? != ":scope"
+                || expect_atom(&items[3])? != ":audit-channel"
+                || expect_atom(&items[5])? != ":max-uses"
+            {
+                return Err(err_at(
+                    sexpr,
+                    "Expected (BreakGlassCap :scope \"...\" :audit-channel \"...\" :max-uses <int>)",
+                ));
+            }
+            let scope = expect_str(&items[2])?.to_string();
+            let audit_channel = expect_str(&items[4])?.to_string();
+            let max_uses: u64 = expect_atom(&items[6])?
+                .parse()
+                .map_err(|_| err_at(&items[6], "Expected positive integer for :max-uses"))?;
+            Ok(CapType::BreakGlassCap {
+                scope,
+                audit_channel,
+                max_uses,
             })
         }
         other => Err(err_at(&items[0], format!("Unknown capability type '{other}'"))),
@@ -782,6 +836,21 @@ fn parse_expr(sexpr: &SExpr) -> Result<Expr, ParseError> {
                             schema,
                             prompt,
                             input,
+                        })
+                    } else if eff == Eff::HumanApproval && op == EffOp::RequestCapGrant {
+                        if items.len() != 6 {
+                            return Err(err_at(
+                                sexpr,
+                                "Expected (perform HumanApproval request-cap-grant <approval-cap> <CapType> <reason>)",
+                            ));
+                        }
+                        let approval_cap = expect_atom(&items[3])?.to_string();
+                        let requested_cap = parse_cap_type(&items[4])?;
+                        let reason = Box::new(parse_expr(&items[5])?);
+                        Ok(Expr::PerformCapGrant {
+                            approval_cap,
+                            requested_cap,
+                            reason,
                         })
                     } else {
                         let mut args = Vec::new();

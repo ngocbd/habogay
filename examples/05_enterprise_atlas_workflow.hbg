@@ -1,0 +1,34 @@
+; Example 05: Enterprise Workflow (A -> A1 -> Atlas MCP -> Policy Eval -> JIT Owner Approval -> Action X)
+; Demonstrates:
+;   1. Agent A1 holds baseline capabilities YY (dept-a clearance on Atlas MCP, local dept-a FS, ApprovalCap)
+;   2. A1 queries global company intelligence `Atlas` over MCP (`policy.query`) for corporate charter rules
+;   3. A1 calls `Infer<PolicyVerdict>` to interpret the charter rules (returns PolicyVerdict@Untrusted)
+;   4. A1 sanitizes the justification through audited policy `strict-text`
+;   5. A1 requests a Just-in-Time (JIT) Owner capability grant for `/tmp/out/finance-po` (suspends & checkpoints)
+;   6. When Owner approves (`hbg resume ... --input "approved"`), runtime mints one-shot FsCap and executes Action X
+
+(module enterprise_atlas_workflow
+  (schema PolicyVerdict
+    (field decision Str)
+    (field clause Str)
+    (field justification Str))
+
+  (fn main
+    (params)
+    (caps
+      (atlas    (McpCap :server "atlas" :tools ("policy.query" "org.lookup") :clearance "dept-a"))
+      (llm      (LlmCap :max-tokens 1024))
+      (dept-fs  (FsCap  :dir "/tmp/out/dept-a" :mode "rw"))
+      (approval (ApprovalCap :channel "owner-dept-a")))
+    (eff Mcp Infer Fs HumanApproval)
+    (ret Str@Trusted)
+    (let ((charter     (perform Mcp mcp-call atlas "policy.query" "Action X: Create PO 120M VND by Dept A"))
+          (verdict     (perform Infer infer llm PolicyVerdict "Evaluate corporate charter and return decision, clause, justification" charter))
+          (raw-reason  (get verdict justification))
+          (clean-why   (sanitize :policy "strict-text" raw-reason))
+          (draft-done  (perform Fs fs-write dept-fs "/tmp/out/dept-a/po_draft.txt" clean-why))
+          (jit-fin-fs  (perform HumanApproval request-cap-grant approval
+                         (FsCap :dir "/tmp/out/finance-po" :mode "w")
+                         clean-why))
+          (exec-done   (perform Fs fs-write jit-fin-fs "/tmp/out/finance-po/po_120m_approved.txt" clean-why)))
+      "ACTION_X_EXECUTED_WITH_JIT_CAP")))

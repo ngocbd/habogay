@@ -103,10 +103,12 @@ pub enum BaseType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Eff {
+    BreakGlass,
     Clock,
     Fs,
     HumanApproval,
     Infer,
+    Mcp,
     Net,
 }
 
@@ -118,6 +120,8 @@ impl Eff {
             Eff::HumanApproval => 2,
             Eff::Infer => 3,
             Eff::Net => 4,
+            Eff::Mcp => 5,
+            Eff::BreakGlass => 6,
         }
     }
 }
@@ -130,7 +134,10 @@ pub enum EffOp {
     FsWrite,
     ClockNow,
     RequestApproval,
+    RequestCapGrant,
     Infer,
+    McpCall,
+    BreakGlass,
 }
 
 impl EffOp {
@@ -143,6 +150,9 @@ impl EffOp {
             EffOp::ClockNow => 4,
             EffOp::RequestApproval => 5,
             EffOp::Infer => 6,
+            EffOp::McpCall => 7,
+            EffOp::BreakGlass => 8,
+            EffOp::RequestCapGrant => 9,
         }
     }
 
@@ -151,8 +161,10 @@ impl EffOp {
             EffOp::NetGet | EffOp::NetPost => Eff::Net,
             EffOp::FsRead | EffOp::FsWrite => Eff::Fs,
             EffOp::ClockNow => Eff::Clock,
-            EffOp::RequestApproval => Eff::HumanApproval,
+            EffOp::RequestApproval | EffOp::RequestCapGrant => Eff::HumanApproval,
             EffOp::Infer => Eff::Infer,
+            EffOp::McpCall => Eff::Mcp,
+            EffOp::BreakGlass => Eff::BreakGlass,
         }
     }
 }
@@ -193,11 +205,31 @@ impl FsMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CapType {
-    NetCap { host: String, methods: Vec<String> },
-    FsCap { dir: String, mode: FsMode },
-    LlmCap { max_tokens: u64 },
+    NetCap {
+        host: String,
+        methods: Vec<String>,
+    },
+    FsCap {
+        dir: String,
+        mode: FsMode,
+    },
+    LlmCap {
+        max_tokens: u64,
+    },
     ClockCap,
-    ApprovalCap { channel: String },
+    ApprovalCap {
+        channel: String,
+    },
+    McpCap {
+        server: String,
+        tools: Vec<String>,
+        clearance: String,
+    },
+    BreakGlassCap {
+        scope: String,
+        audit_channel: String,
+        max_uses: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +339,11 @@ pub enum Expr {
         prompt: Box<Expr>,
         input: Box<Expr>,
     },
+    PerformCapGrant {
+        approval_cap: String,
+        requested_cap: CapType,
+        reason: Box<Expr>,
+    },
     Handle {
         body: Box<Expr>,
         ret_var: String,
@@ -337,6 +374,26 @@ pub fn host_matches(child: &str, parent: &str) -> bool {
         return child.ends_with(&format!(".{base}")) && child.len() > base.len() + 1;
     }
     false
+}
+
+/// Validates organizational clearance partial order:
+/// `public ⊑ internal ⊑ <dept> ⊑ executive` (distinct departments are incomparable).
+pub fn clearance_le(child: &str, parent: &str) -> bool {
+    if child == parent || child == "public" || parent == "executive" {
+        return true;
+    }
+    if child == "internal" && parent != "public" {
+        return true;
+    }
+    false
+}
+
+/// Validates dotted scope containment (`"erp.po"` matches `"erp"` or `"erp.po"`).
+pub fn scope_matches(child: &str, parent: &str) -> bool {
+    if child.is_empty() || parent.is_empty() {
+        return false;
+    }
+    child == parent || child.starts_with(&format!("{parent}."))
 }
 
 /// Validates clean absolute directory containment (`dirSubpath`), rejecting any `..` traversal.
@@ -425,6 +482,35 @@ impl CapType {
                 CapType::ApprovalCap { channel: chc },
                 CapType::ApprovalCap { channel: chp },
             ) => chc == chp,
+            (
+                CapType::McpCap {
+                    server: sc,
+                    tools: tc,
+                    clearance: clc,
+                },
+                CapType::McpCap {
+                    server: sp,
+                    tools: tp,
+                    clearance: clp,
+                },
+            ) => {
+                sc == sp
+                    && !tc.is_empty()
+                    && tc.iter().all(|t| tp.iter().any(|pt| pt == t))
+                    && clearance_le(clc, clp)
+            }
+            (
+                CapType::BreakGlassCap {
+                    scope: sc,
+                    audit_channel: ac,
+                    max_uses: uc,
+                },
+                CapType::BreakGlassCap {
+                    scope: sp,
+                    audit_channel: ap,
+                    max_uses: up,
+                },
+            ) => scope_matches(sc, sp) && ac == ap && *uc > 0 && uc <= up,
             _ => false,
         }
     }

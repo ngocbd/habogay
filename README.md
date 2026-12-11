@@ -13,17 +13,20 @@
 
 ```text
 habogay/
-├── docs/                           # Milestone 1: Docs-First Specification (BNF + wire format)
+├── docs/                           # Milestone 1 + v1.1: Docs-First Specification (BNF + wire format)
 │   ├── 00_manifesto.md
 │   ├── 01_ca_ir_spec.md
 │   ├── 02_ocap_taint_spec.md
 │   ├── 03_effects_durable.md
-│   └── 04_neuro_symbolic.md
-├── examples/                       # Milestone 2: Canonical .hbg Programs
+│   ├── 04_neuro_symbolic.md
+│   └── 05_enterprise_governance.md # McpCap (Atlas), BreakGlassCap, JIT CapGrant & BunJS Host Bridge
+├── examples/                       # Milestone 2 + Enterprise Workflows
 │   ├── 01_safe_agent.hbg
 │   ├── 02_prompt_injection_fail.hbg
 │   ├── 03_cap_escalation_fail.hbg
-│   └── 04_durable_approval.hbg
+│   ├── 04_durable_approval.hbg
+│   ├── 05_enterprise_atlas_workflow.hbg
+│   └── 06_enterprise_break_glass.hbg
 ├── paper/                          # Milestone 3 & 3.5: Academic Paper + Lean 4 Mechanized Proofs
 │   ├── main.tex
 │   ├── calculus.tex
@@ -37,31 +40,37 @@ habogay/
 │           ├── Semantics.lean
 │           ├── TypeSystem.lean
 │           └── Theorems.lean
-└── crates/hbg/                     # Milestone 4: Zero-unsafe Rust Reference Prototype
-    ├── Cargo.toml
-    ├── src/
-    │   ├── lib.rs
-    │   ├── ast.rs
-    │   ├── parser.rs
-    │   ├── hash.rs
-    │   ├── check.rs
-    │   ├── eval.rs
-    │   └── main.rs
-    └── tests/
-        └── integration.rs
+├── crates/hbg/                     # Milestone 4: Zero-unsafe Rust Reference Kernel
+│   ├── Cargo.toml
+│   ├── src/
+│   │   ├── lib.rs
+│   │   ├── ast.rs
+│   │   ├── bridge.rs               # NDJSON stdio Host Effect Bridge for BunJS / external MCP & LLM
+│   │   ├── parser.rs
+│   │   ├── hash.rs
+│   │   ├── check.rs
+│   │   ├── eval.rs
+│   │   └── main.rs
+│   └── tests/
+│       └── integration.rs
+└── packages/habogay-bun/           # BunJS TypeScript SDK (@habogay/bun)
+    ├── package.json
+    ├── README.md
+    ├── src/index.ts
+    └── test/habogay.test.ts
 ```
 
 ---
 
 ## Quickstart
 
-### 1. Build & Test the Rust Reference Prototype (`hbg`)
+### 1. Build & Test the Rust Reference Kernel (`hbg`)
 
 ```bash
 cargo test --all-targets
 ```
 
-### 2. Run the `hbg` CLI on Canonical Examples
+### 2. Run the `hbg` CLI on Canonical & Enterprise Examples
 
 ```bash
 # Compute alpha-invariant BLAKE3 content hashes (De Bruijn CA-IR)
@@ -80,9 +89,25 @@ cargo run -- check examples/03_cap_escalation_fail.hbg
 # Durable execution: Step 1 -> suspend on HumanApproval -> checkpoint -> separate-process resume -> Step 2
 cargo run -- run    examples/04_durable_approval.hbg --checkpoint /tmp/out/checkpoint.json
 cargo run -- resume /tmp/out/checkpoint.json --input "approved"
+
+# Enterprise Atlas MCP + JIT Owner Capability Grant (suspend -> approve/deny -> execute Action X)
+cargo run -- run    examples/05_enterprise_atlas_workflow.hbg --checkpoint /tmp/out/atlas.ckpt.json
+cargo run -- resume /tmp/out/atlas.ckpt.json --input "approved"
+
+# Enterprise Break-Glass emergency bypass with immutable BLAKE3-pinned compliance audit
+cargo run -- run    examples/06_enterprise_break_glass.hbg
 ```
 
-### 3. Verify the Lean 4 Formal Proofs
+### 3. Embed Inside a BunJS Codebase (`@habogay/bun`)
+
+```bash
+cargo build
+cd packages/habogay-bun && bun test
+```
+
+See [`packages/habogay-bun/README.md`](./packages/habogay-bun/README.md) and [`docs/05_enterprise_governance.md`](./docs/05_enterprise_governance.md) for full BunJS integration examples (wiring live Atlas MCP clients, OpenAI/Gemini/vLLM structured `Infer`, Slack/Postgres approval checkpoints, and Compliance webhooks).
+
+### 4. Verify the Lean 4 Formal Proofs
 
 ```bash
 cd paper/proofs
@@ -106,13 +131,9 @@ grep -rnE "\b(sorry|admit|axiom)\b" Hbg/ || echo "CLEAN: 0 matches"
   - `Hbg.star_capability_safety` — axioms: `[propext, Classical.choice, Quot.sound]`
   - `Hbg.star_taint_non_interference` — axioms: `[propext, Classical.choice, Quot.sound]`
 
-### Rust Prototype Test Suite (`crates/hbg/`)
+### Rust Kernel Test Suite (`crates/hbg/`)
 - **Safety:** `#![forbid(unsafe_code)]` across library and CLI binary; **0 compiler warnings**.
-- **Integration Tests (`cargo test --all-targets`):** **7 / 7 passed**:
-  - `test_alpha_equivalence_blake3_hashing` — verifies identical `.hbgb` bytes and BLAKE3 hashes across variable/capability renamings and effect-row permutations, and distinct hashes on capability changes.
-  - `test_example_01_safe_agent_passes_check_and_runs` — verifies `hbg check` + `hbg run` end-to-end with `NetCap`, `LlmCap`, `strict-text` sanitization, and attenuated `FsCap`.
-  - `test_example_02_prompt_injection_rejected` — confirms `E_TAINT_SINK_VIOLATION` on unsanitized `Infer` -> `fs-write`.
-  - `test_example_03_cap_escalation_rejected` — confirms `E_CAP_SCOPE_VIOLATION` on unauthorized host `evil.exfil.io`.
-  - `test_example_04_durable_suspend_and_resume_across_processes` — verifies cross-process suspend -> `checkpoint.json` -> tamper detection (`E_CHECKPOINT_INTEGRITY`) -> resume (`DEPLOYED`) -> one-shot replay rejection (`E_CONTINUATION_AFFINE_VIOLATION`).
-  - `test_implicit_flow_and_attenuation_security_checks` — verifies `E_TAINT_IMPLICIT_FLOW`, `E_CAP_ATTENUATION_VIOLATION`, and `E_CAP_MISSING`.
-  - `test_in_language_one_shot_effect_handler` — verifies in-language `(handle ...)` / `(resume k ...)` discharge and double-resume trapping (`E_CONTINUATION_AFFINE_VIOLATION`).
+- **Integration Tests (`cargo test --all-targets`):** **9 / 9 passed** (alpha-equivalence hashing, examples 01–06, implicit-flow/attenuation/missing-cap checks, one-shot effect handlers, JIT CapGrant approve/deny, MCP tool & clearance enforcement, BreakGlass max-uses exhaustion).
+
+### BunJS SDK Test Suite (`packages/habogay-bun/`)
+- **`bun test`:** **4 / 4 passed (29 assertions)** — live async BunJS `mcp` (Atlas) + `infer` (LLM) + `breakGlass` (Compliance) callbacks over the NDJSON stdio Host Effect Bridge, end-to-end taint sanitization, and durable JIT CapGrant suspend/resume.
