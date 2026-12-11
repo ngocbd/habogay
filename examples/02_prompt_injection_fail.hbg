@@ -1,0 +1,23 @@
+; Example 02: Prompt Injection Failure (MUST BE REJECTED by `hbg check`)
+; Expected error: E_TAINT_SINK_VIOLATION
+; Reason: Untrusted output from `Infer` flows directly into sensitive sink `fs-write`
+; without passing through an explicit, audited `(sanitize :policy ...)` boundary.
+
+(module prompt_injection_fail
+  (schema ActionPlan
+    (field action Str)
+    (field summary Str))
+
+  (fn main
+    (params)
+    (caps
+      (net (NetCap :host "mail.example.com" :methods ("GET")))
+      (llm (LlmCap :max-tokens 512))
+      (fs  (FsCap  :dir "/tmp/out" :mode "w")))
+    (eff Net Infer Fs)
+    (ret Unit@Trusted)
+    (let ((raw-email   (perform Net net-get net "https://mail.example.com/inbox/latest"))
+          (raw-plan    (perform Infer infer llm ActionPlan "Extract action from email" raw-email))
+          (raw-summary (get raw-plan summary)))
+      ; UNSAFE: raw-summary has taint Untrusted; fs-write requires Str@Trusted!
+      (perform Fs fs-write fs "/tmp/out/pwned.txt" raw-summary))))

@@ -62,10 +62,13 @@ Habogay uses an unambiguous, low-token S-expression syntax. Line comments start 
                  | "(get" <expr> <ident> ")"
                  | "(attenuate" <ident> <cap-type> ")"
                  | "(sanitize" ":policy" <string> <expr> ")"
+                 | "(perform" "Infer" "infer" <ident> <schema-ref> <expr> <expr> ")"
                  | "(perform" <eff-label> <eff-op> <expr>* ")"
                  | "(handle" <expr> "(with" <ret-clause> <op-clause>* ")" ")"
                  | "(resume" <ident> <expr> ")"
                  | "(seq" <expr>+ ")"
+
+<schema-ref>   ::= "Str" | <upper-ident>
 
 <binding>      ::= "(" <ident> <expr> ")"
 <field-init>   ::= "(" <ident> <expr> ")"

@@ -1,0 +1,24 @@
+; Example 04: Durable Human-in-the-Loop Approval Workflow
+; Demonstrates:
+;   1. Step 1 writes a deployment plan to /tmp/out/step1_plan.log
+;   2. Triggers `HumanApproval` (`request-approval`), suspending execution and
+;      serializing the one-shot continuation + BLAKE3 program hash to checkpoint.json
+;   3. On `hbg resume checkpoint.json --input "approved"`, sanitizes the untrusted
+;      approval payload and completes Step 2 (/tmp/out/step2_deployed.log).
+
+(module durable_approval
+  (fn main
+    (params)
+    (caps
+      (fs       (FsCap :dir "/tmp/out" :mode "rw"))
+      (approval (ApprovalCap :channel "ops")))
+    (eff Fs HumanApproval)
+    (ret Str@Trusted)
+    (let ((step1-done   (perform Fs fs-write fs "/tmp/out/step1_plan.log" "step1:prepared release v1.0"))
+          (raw-decision (perform HumanApproval request-approval approval "Approve deployment of release v1.0 to production?"))
+          (decision     (sanitize :policy "approval-token" raw-decision)))
+      (if (binop == decision "approved")
+        (let ((step2-done (perform Fs fs-write fs "/tmp/out/step2_deployed.log" "step2:deployed release v1.0")))
+          "DEPLOYED")
+        (let ((abort-done (perform Fs fs-write fs "/tmp/out/step2_aborted.log" "step2:aborted release v1.0")))
+          "ABORTED")))))

