@@ -2,84 +2,125 @@
 
 `@habogay/bun` embeds the zero-`unsafe` Rust **`hbg`** kernel directly inside your BunJS backend using `Bun.spawn` and a bidirectional **NDJSON stdio Host Effect Bridge** (`--host-bridge`).
 
-## Why This Architecture Fits a BunJS Company Stack
-
-1. **Zero Rewrite of Your BunJS App:** Keep your existing BunJS APIs, `@modelcontextprotocol/sdk` client (for **Atlas**), LLM SDKs (OpenAI / Gemini / Anthropic / vLLM), Postgres/Redis, and Slack/Lark webhooks in TypeScript.
-2. **Hard Security Kernel in Rust:** Before any action runs, `hbg` statically enforces OCap allowlists (`McpCap`, `FsCap`, `NetCap`, `BreakGlassCap`), clearance boundaries, and taint integrity (`Trusted ⊑ Untrusted`).
-3. **Host Responses Stay `Untrusted`:** Even when your BunJS callback returns live data from Atlas MCP or an LLM, `hbg` unconditionally tags it `Untrusted` inside Rust so prompt-injected payloads can never reach sensitive sinks without an audited `Sanitizer`.
-4. **Durable Approval Across Restarts:** When `A1` needs Owner approval (`request-cap-grant`), `hbg` suspends to a BLAKE3-pinned `checkpoint.json` (which you can store in Postgres/S3). Hours later, when Owner clicks Approve in Slack/UI, BunJS calls `hbg.resume(checkpointPath, "approved")`.
+It provides four production building blocks for TypeScript/BunJS teams:
+1. **[`HabogayClient`](./src/index.ts)** — `checkSource`, `hashSource`, `runWithStore`, `resumeFromStore` with live async callbacks for Atlas MCP, LLM `Infer`, and Compliance `BreakGlass`.
+2. **[`WorkflowBuilder`](./src/builder.ts)** — fluent TypeScript builder that compiles directly to canonical `.hbg` S-expressions (no hand-writing S-expressions required).
+3. **[`injectCapabilities` & `authorityFromIamPrincipal`](./src/iam.ts)** — forces backend IAM/JWT capabilities onto any untrusted/LLM-generated `.hbg` plan before `hbg check` (preventing agents from granting themselves extra tools or higher clearance).
+4. **[`CheckpointStore` (`InMemoryCheckpointStore` & `SqliteCheckpointStore`)](./src/checkpoint_store.ts)** — stateless durable checkpoints backed by Memory, Bun's native `bun:sqlite`, or a 3-method adapter over Postgres / Redis / S3.
 
 ---
 
-## Quick Usage in BunJS
+## 1. Authoring Workflows in TypeScript (`WorkflowBuilder`)
 
 ```ts
-import { HabogayClient } from "@habogay/bun";
+import { Cap, defineWorkflow, Expr, HabogayClient } from "@habogay/bun";
 
-const hbg = new HabogayClient({
-  // Optional: defaults to HBG_BIN env var or target/release/hbg
-  binaryPath: "/usr/local/bin/hbg",
+const hbg = new HabogayClient();
+
+const source = defineWorkflow("po_approval_agent")
+  .schema("PolicyCheck", { decision: "Str", summary: "Str" })
+  .cap("atlas", Cap.mcp("atlas", ["policy.query"], "dept-a"))
+  .cap("llm", Cap.llm(512))
+  .cap("dept-fs", Cap.fs("/tmp/out/dept-a", "rw"))
+  .stepMcpCall("rules", "atlas", "policy.query", "Check PO < 50M VND rule")
+  .stepInfer("verdict", "llm", "PolicyCheck", "Summarize policy", Expr.ref("rules"))
+  .stepGet("raw-sum", "verdict", "summary")
+  .stepSanitize("clean-sum", "strict-text", Expr.ref("raw-sum"))
+  .stepFsWrite("done", "dept-fs", "/tmp/out/dept-a/po.txt", Expr.ref("clean-sum"))
+  .returns("Str@Trusted", Expr.str("PO_CREATED"))
+  .build();
+
+const check = await hbg.checkSource(source);
+if (!check.ok) throw new Error(JSON.stringify(check.diagnostics));
+```
+
+---
+
+## 2. Securing LLM-Generated Plans with Corporate IAM (`injectCapabilities`)
+
+Never let an LLM agent declare its own `(caps ...)`. Always overwrite them from your verified JWT / IAM user record before calling `hbg.checkSource(...)`:
+
+```ts
+import {
+  authorityFromIamPrincipal,
+  HabogayClient,
+  injectCapabilities,
+} from "@habogay/bun";
+
+const hbg = new HabogayClient();
+
+// Derived strictly from your BunJS auth middleware / IAM database
+const authority = authorityFromIamPrincipal({
+  userId: currentUser.id,
+  department: currentUser.department,
+  clearance: currentUser.clearance,          // e.g. "dept-a"
+  atlasTools: ["policy.query", "org.lookup"],
+  workspaceDir: `/var/data/${currentUser.department}`,
+  llmMaxTokens: 1024,
+  ownerApprovalChannel: `owner-${currentUser.department}`,
 });
 
-// 1. Statically verify an LLM-generated or stored .hbg workflow plan
-const check = await hbg.checkFile("examples/05_enterprise_atlas_workflow.hbg");
-if (!check.ok) {
-  throw new Error(`Blocked by Habogay: ${JSON.stringify(check.diagnostics)}`);
-}
+// Even if an LLM tried to sneak `(McpCap :tools ("hr.salaries") :clearance "executive")`,
+// `injectCapabilities` strips & replaces `(caps ...)` and `(eff ...)` with `authority`.
+const sealedPlan = injectCapabilities(llmGeneratedHbg, { authority });
 
-// 2. Execute with real BunJS callbacks for Atlas MCP, LLM, and Compliance
-const outcome = await hbg.runFile("examples/05_enterprise_atlas_workflow.hbg", {
-  checkpointPath: "/var/lib/habogay/po_120m.ckpt.json",
+const report = await hbg.checkSource(sealedPlan);
+if (!report.ok) {
+  // Statically rejected with E_CAP_SCOPE_VIOLATION / E_TAINT_SINK_VIOLATION
+  return Response.json({ error: report.diagnostics }, { status: 403 });
+}
+```
+
+---
+
+## 3. Stateless Durable Approvals with DB Checkpoints (`SqliteCheckpointStore` / Postgres)
+
+```ts
+import {
+  HabogayClient,
+  SqliteCheckpointStore, // or InMemoryCheckpointStore / custom Postgres CheckpointStore
+} from "@habogay/bun";
+
+const hbg = new HabogayClient();
+const store = new SqliteCheckpointStore("./data/habogay_checkpoints.sqlite");
+
+// Request 1 (Pod A): runs until `request-cap-grant`, persists BLAKE3-sealed checkpoint in DB
+const { outcome, checkpointId } = await hbg.runWithStore(sealedPlan, {
+  store,
   handlers: {
-    mcp: async ({ server, tool, clearance, payload }) => {
-      // Forward to your real Atlas MCP server with employee A's clearance header!
-      return await atlasMcpClient.callTool(tool, { query: payload, clearance });
-    },
-    infer: async ({ schema, fields, prompt, input, max_tokens }) => {
-      // Call your real LLM provider with structured JSON output
-      const result = await callCompanyLlm({ schema, fields, prompt, input, max_tokens });
-      return { value: result.json, tokensUsed: result.usage.totalTokens };
-    },
-    breakGlass: async (auditEvent) => {
-      // Alert Compliance Slack + write immutable Postgres record
-      await sendComplianceAlert(auditEvent);
-    },
+    mcp: async ({ tool, clearance, payload }) =>
+      atlasMcpClient.callTool(tool, { query: payload, clearance }),
+    infer: async ({ schema, fields, prompt, input, max_tokens }) =>
+      callCompanyLlm({ schema, fields, prompt, input, max_tokens }),
+    breakGlass: async (auditEvent) =>
+      sendComplianceAlert(auditEvent),
   },
 });
 
-if (outcome.status === "suspended") {
-  // Send approval card to Owner with exact BLAKE3 program_hash & requested_cap
-  await sendSlackApprovalCard({
+if (outcome.status === "suspended" && checkpointId) {
+  await sendOwnerSlackApproval({
+    checkpointId,
     channel: outcome.suspended_effect.channel,
-    programHash: outcome.program_hash,
     requestedCap: outcome.suspended_effect.requested_cap,
+    programHash: outcome.program_hash,
     reason: outcome.suspended_effect.prompt,
-    checkpointPath: outcome.checkpoint_path!,
   });
 }
 
-// 3. Later, in your Slack/Web webhook handler when Owner clicks Approve:
-const resumed = await hbg.resume("/var/lib/habogay/po_120m.ckpt.json", "approved");
+// Request 2 (Pod B, hours later when Owner clicks Approve on Slack):
+const resumed = await hbg.resumeFromStore(store, checkpointId!, "approved");
 ```
+
+To use **Postgres / Drizzle / Prisma / Redis**, simply implement the 3-method [`CheckpointStore`](./src/checkpoint_store.ts) interface (`save`, `load`, `markStatus`) storing `record.rawJson` verbatim in a `TEXT` or `JSONB` column (Rust `hbg` automatically re-verifies the BLAKE3 digest on resume to detect DB tampering!).
 
 ---
 
 ## Running Tests
 
 ```bash
-# Build the Rust kernel binary first (from repo root)
+# From repo root
 cargo build
-
-# Run BunJS SDK tests
 cd packages/habogay-bun && bun test
 ```
 
----
-
-## Alternative Integration Modes (Roadmap)
-
-| Mode | Latency | Process Isolation | Async MCP/LLM Callbacks | Best For |
-| :--- | :--- | :--- | :--- | :--- |
-| **`Bun.spawn` + NDJSON Bridge (implemented)** | ~2–5 ms | Full OS process boundary | Native `async/await` | Production workflows, Atlas MCP, durable checkpoints |
-| **`bun:ffi` (`cdylib` shared lib)** | < 0.1 ms | In-process | Sync / trampoline | Ultra-high-QPS static `check()` / `hash()` gatekeeping |
-| **WASM (`wasm32-unknown-unknown`)** | < 0.5 ms | Wasm sandbox | JS host imports | Edge workers / browser playground |
+Latest verification: **8 / 8 passed (54 assertions)**.

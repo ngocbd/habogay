@@ -56,7 +56,11 @@ habogay/
 └── packages/habogay-bun/           # BunJS TypeScript SDK (@habogay/bun)
     ├── package.json
     ├── README.md
-    ├── src/index.ts
+    ├── src/
+    │   ├── index.ts                # HabogayClient (Bun.spawn NDJSON bridge + runWithStore/resumeFromStore)
+    │   ├── builder.ts              # Fluent TypeScript WorkflowBuilder -> .hbg compiler
+    │   ├── iam.ts                  # authorityFromIamPrincipal + injectCapabilities security boundary
+    │   └── checkpoint_store.ts     # CheckpointStore (InMemoryCheckpointStore + bun:sqlite SqliteCheckpointStore)
     └── test/habogay.test.ts
 ```
 
@@ -105,7 +109,7 @@ cargo build
 cd packages/habogay-bun && bun test
 ```
 
-See [`packages/habogay-bun/README.md`](./packages/habogay-bun/README.md) and [`docs/05_enterprise_governance.md`](./docs/05_enterprise_governance.md) for full BunJS integration examples (wiring live Atlas MCP clients, OpenAI/Gemini/vLLM structured `Infer`, Slack/Postgres approval checkpoints, and Compliance webhooks).
+See [`packages/habogay-bun/README.md`](./packages/habogay-bun/README.md) and [`docs/05_enterprise_governance.md`](./docs/05_enterprise_governance.md) for full BunJS integration examples (`WorkflowBuilder`, IAM `injectCapabilities`, `SqliteCheckpointStore` / `InMemoryCheckpointStore`, live Atlas MCP clients, OpenAI/Gemini/vLLM structured `Infer`, and Compliance webhooks).
 
 ### 4. Verify the Lean 4 Formal Proofs
 
@@ -136,4 +140,4 @@ grep -rnE "\b(sorry|admit|axiom)\b" Hbg/ || echo "CLEAN: 0 matches"
 - **Integration Tests (`cargo test --all-targets`):** **9 / 9 passed** (alpha-equivalence hashing, examples 01–06, implicit-flow/attenuation/missing-cap checks, one-shot effect handlers, JIT CapGrant approve/deny, MCP tool & clearance enforcement, BreakGlass max-uses exhaustion).
 
 ### BunJS SDK Test Suite (`packages/habogay-bun/`)
-- **`bun test`:** **4 / 4 passed (29 assertions)** — live async BunJS `mcp` (Atlas) + `infer` (LLM) + `breakGlass` (Compliance) callbacks over the NDJSON stdio Host Effect Bridge, end-to-end taint sanitization, and durable JIT CapGrant suspend/resume.
+- **`bun test`:** **8 / 8 passed (54 assertions)** — live async BunJS `mcp` (Atlas) + `infer` (LLM) + `breakGlass` (Compliance) callbacks over NDJSON Host Bridge, `WorkflowBuilder` TS-to-`.hbg` compilation, `injectCapabilities` defeating malicious LLM self-granted capabilities, `InMemoryCheckpointStore`, and `SqliteCheckpointStore` (`bun:sqlite`) with DB tamper detection and one-shot replay rejection.

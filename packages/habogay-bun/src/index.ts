@@ -1,8 +1,46 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import type {
+  CheckpointRecord,
+  CheckpointStore,
+} from "./checkpoint_store.ts";
+
+export {
+  Cap,
+  defineWorkflow,
+  escapeHbgString,
+  Expr,
+  renderCapSpec,
+  WorkflowBuilder,
+  type CapSpec,
+  type EffLabel,
+  type FsMode,
+  type HbgExpr,
+  type SanitizerPolicy,
+  type SchemaDef,
+  type SchemaFieldType,
+} from "./builder.ts";
+
+export {
+  authorityFromIamPrincipal,
+  injectCapabilities,
+  type AuthoritativeAuthority,
+  type IamPrincipal,
+  type InjectCapabilitiesOptions,
+} from "./iam.ts";
+
+export {
+  InMemoryCheckpointStore,
+  SqliteCheckpointStore,
+  type CheckpointRecord,
+  type CheckpointStatus,
+  type CheckpointStore,
+  type StoredSuspendedEffect,
+} from "./checkpoint_store.ts";
 
 export interface Diagnostic {
   code: string;
@@ -78,6 +116,20 @@ export interface HostHandlers {
 export interface RunOptions {
   checkpointPath?: string;
   handlers?: HostHandlers;
+}
+
+export interface RunWithStoreOptions {
+  /** Pluggable Memory / SQLite / Postgres / Redis checkpoint store. */
+  store: CheckpointStore;
+  /** Optional custom checkpoint ID (defaults to `crypto.randomUUID()`). */
+  checkpointId?: string;
+  handlers?: HostHandlers;
+}
+
+export interface RunWithStoreResult {
+  outcome: EvalOutcome;
+  /** Non-null when `outcome.status === "suspended"` and persisted into `store`. */
+  checkpointId?: string;
 }
 
 export interface CompletedOutcome {
@@ -191,6 +243,97 @@ export class HabogayClient {
   /** Verifies and runs an in-memory `.hbg` source string with live BunJS effect handlers. */
   async runSource(source: string, options: RunOptions = {}): Promise<EvalOutcome> {
     return this.withTempSource(source, (file) => this.runFile(file, options));
+  }
+
+  /**
+   * Stateless execution for multi-replica BunJS servers:
+   * runs `source` and, if suspended on `HumanApproval` / `request-cap-grant`,
+   * persists the BLAKE3-sealed checkpoint JSON into `options.store` (Memory / SQLite / Postgres / Redis)
+   * without leaving any local files behind.
+   */
+  async runWithStore(
+    source: string,
+    options: RunWithStoreOptions,
+  ): Promise<RunWithStoreResult> {
+    const dir = await mkdtemp(join(tmpdir(), "habogay-store-run-"));
+    const srcFile = join(dir, "workflow.hbg");
+    const ckptFile = join(dir, "checkpoint.json");
+    try {
+      await writeFile(srcFile, source, "utf8");
+      const outcome = await this.runFile(srcFile, {
+        checkpointPath: ckptFile,
+        handlers: options.handlers,
+      });
+
+      if (outcome.status === "suspended") {
+        const rawJson = await readFile(ckptFile, "utf8");
+        const checkpointId = options.checkpointId ?? crypto.randomUUID();
+        const now = new Date().toISOString();
+        const record: CheckpointRecord = {
+          id: checkpointId,
+          checkpointHash: outcome.checkpoint_hash,
+          programHash: outcome.program_hash,
+          status: "pending",
+          suspendedEffect: outcome.suspended_effect,
+          rawJson,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await options.store.save(record);
+        return {
+          outcome: {
+            ...outcome,
+            checkpoint_path: undefined,
+          },
+          checkpointId,
+        };
+      }
+
+      return { outcome };
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Loads a BLAKE3-sealed checkpoint from `store` (Memory / SQLite / Postgres / Redis),
+   * resumes it with `input` (`"approved"` / `"rejected"` / payload), enforces one-shot
+   * resumption & tamper verification in Rust, and updates the record status in `store`.
+   */
+  async resumeFromStore(
+    store: CheckpointStore,
+    checkpointId: string,
+    input: string,
+    handlers: HostHandlers = {},
+  ): Promise<EvalOutcome> {
+    const record = await store.load(checkpointId);
+    if (!record) {
+      return {
+        status: "error",
+        code: "E_CHECKPOINT_NOT_FOUND",
+        message: `Checkpoint '${checkpointId}' not found in store`,
+      };
+    }
+
+    const dir = await mkdtemp(join(tmpdir(), "habogay-store-resume-"));
+    const ckptFile = join(dir, "checkpoint.json");
+    try {
+      await writeFile(ckptFile, record.rawJson, "utf8");
+      const outcome = await this.resume(ckptFile, input, handlers);
+
+      const updatedRawJson = await readFile(ckptFile, "utf8");
+      if (outcome.status === "completed") {
+        await store.markStatus(checkpointId, "resumed", updatedRawJson);
+      } else if (
+        outcome.status === "error" &&
+        outcome.code === "E_CAP_GRANT_DENIED"
+      ) {
+        await store.markStatus(checkpointId, "denied", updatedRawJson);
+      }
+      return outcome;
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 
   /**
