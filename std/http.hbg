@@ -1,0 +1,50 @@
+; Habogay Standard Library: std/http.hbg
+
+(module std_http
+  (fn http_json
+    (params (status Int@Trusted) (body Str@Trusted))
+    (caps)
+    (eff)
+    (ret HttpResponse@Trusted)
+    (record HttpResponse
+      (status status)
+      (content_type "application/json")
+      (body body)))
+
+  (fn http_ok
+    (params (body Str@Trusted))
+    (caps)
+    (eff)
+    (ret HttpResponse@Trusted)
+    (call http_json 200 body))
+
+  (fn http_created
+    (params (body Str@Trusted))
+    (caps)
+    (eff)
+    (ret HttpResponse@Trusted)
+    (call http_json 201 body))
+
+  (fn http_bad_request
+    (params (msg Str@Trusted))
+    (caps)
+    (eff)
+    (ret HttpResponse@Trusted)
+    (call http_json 400 (std json-obj "error" "bad_request" "message" msg)))
+
+  (fn http_not_found
+    (params (msg Str@Trusted))
+    (caps)
+    (eff)
+    (ret HttpResponse@Trusted)
+    (call http_json 404 (std json-obj "error" "not_found" "message" msg)))
+
+  (fn http_text
+    (params (status Int@Trusted) (body Str@Trusted))
+    (caps)
+    (eff)
+    (ret HttpResponse@Trusted)
+    (record HttpResponse
+      (status status)
+      (content_type "text/plain; charset=utf-8")
+      (body body))))

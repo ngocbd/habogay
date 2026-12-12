@@ -14,10 +14,18 @@ name = "hbg"
 path = "src/lib.rs"
 
 [dependencies]
+base64 = "0.22"
 blake3 = "1.5"
+bytemuck = { version = "1.21", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+pollster = "0.4"
+ratatui = "0.29"
+regex = "1.11"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tiny_http = "0.12"
 ureq = "2.10"
+wgpu = "23.0"
+winit = "0.30"

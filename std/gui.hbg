@@ -1,0 +1,94 @@
+; Habogay Standard Library: std/gui.hbg
+; Declarative immediate-mode scene builders for Habogay's direct-GPU wgpu/WGSL GUI engine.
+
+(module std_gui
+  (fn gui_rect
+    (params (id Str@Trusted) (x Int@Trusted) (y Int@Trusted) (w Int@Trusted) (h Int@Trusted) (bg Str@Trusted) (radius Int@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj
+      "kind" "rect"
+      "id" id
+      "x" x
+      "y" y
+      "w" w
+      "h" h
+      "bg" bg
+      "radius" radius))
+
+  (fn gui_panel
+    (params (id Str@Trusted) (x Int@Trusted) (y Int@Trusted) (w Int@Trusted) (h Int@Trusted) (bg Str@Trusted) (border Str@Trusted) (title Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj
+      "kind" "panel"
+      "id" id
+      "x" x
+      "y" y
+      "w" w
+      "h" h
+      "bg" bg
+      "border" border
+      "title" title
+      "radius" 10))
+
+  (fn gui_label
+    (params (id Str@Trusted) (x Int@Trusted) (y Int@Trusted) (text Str@Trusted) (color Str@Trusted) (scale Int@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj
+      "kind" "label"
+      "id" id
+      "x" x
+      "y" y
+      "text" text
+      "color" color
+      "scale" (std math-clamp scale 1 6)))
+
+  (fn gui_button
+    (params (id Str@Trusted) (x Int@Trusted) (y Int@Trusted) (w Int@Trusted) (h Int@Trusted) (label Str@Trusted) (bg Str@Trusted) (fg Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj
+      "kind" "button"
+      "id" id
+      "x" x
+      "y" y
+      "w" w
+      "h" h
+      "label" label
+      "bg" bg
+      "fg" fg
+      "radius" 8))
+
+  (fn gui_progress
+    (params (id Str@Trusted) (x Int@Trusted) (y Int@Trusted) (w Int@Trusted) (h Int@Trusted) (percent Int@Trusted) (fill Str@Trusted) (track Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj
+      "kind" "progress"
+      "id" id
+      "x" x
+      "y" y
+      "w" w
+      "h" h
+      "percent" (std math-clamp percent 0 100)
+      "fill" fill
+      "track" track
+      "radius" 6))
+
+  (fn gui_scene
+    (params (clear_color Str@Trusted) (nodes_json_array Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (binop concat
+      "{\"clear\":"
+      (binop concat (std json-escape clear_color)
+        (binop concat ",\"nodes\":"
+          (binop concat nodes_json_array "}"))))))

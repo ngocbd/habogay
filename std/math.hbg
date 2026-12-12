@@ -1,0 +1,44 @@
+; Habogay Standard Library: std/math.hbg
+
+(module std_math
+  (fn math_abs
+    (params (x Int@Trusted))
+    (caps)
+    (eff)
+    (ret Int@Trusted)
+    (std math-abs x))
+
+  (fn math_min
+    (params (a Int@Trusted) (b Int@Trusted))
+    (caps)
+    (eff)
+    (ret Int@Trusted)
+    (std math-min a b))
+
+  (fn math_max
+    (params (a Int@Trusted) (b Int@Trusted))
+    (caps)
+    (eff)
+    (ret Int@Trusted)
+    (std math-max a b))
+
+  (fn math_clamp
+    (params (x Int@Trusted) (lo Int@Trusted) (hi Int@Trusted))
+    (caps)
+    (eff)
+    (ret Int@Trusted)
+    (std math-clamp x lo hi))
+
+  (fn math_square
+    (params (x Int@Trusted))
+    (caps)
+    (eff)
+    (ret Int@Trusted)
+    (binop * x x))
+
+  (fn math_is_even
+    (params (x Int@Trusted))
+    (caps)
+    (eff)
+    (ret Bool@Trusted)
+    (binop == (binop % x 2) 0)))

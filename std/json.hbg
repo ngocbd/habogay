@@ -1,0 +1,30 @@
+; Habogay Standard Library: std/json.hbg
+
+(module std_json
+  (fn json_ok
+    (params (msg Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj "ok" true "message" msg))
+
+  (fn json_err
+    (params (code Str@Trusted) (msg Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj "ok" false "error" code "message" msg))
+
+  (fn json_empty_array
+    (params)
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    "[]")
+
+  (fn json_empty_map
+    (params)
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    "{}"))

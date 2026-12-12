@@ -62,6 +62,31 @@ pub fn builtin_schemas() -> Vec<SchemaDecl> {
                 },
             ],
         },
+        SchemaDecl {
+            name: "GuiEvent".into(),
+            fields: vec![
+                FieldDecl {
+                    name: "kind".into(),
+                    ty: BaseType::Str,
+                },
+                FieldDecl {
+                    name: "target".into(),
+                    ty: BaseType::Str,
+                },
+                FieldDecl {
+                    name: "x".into(),
+                    ty: BaseType::Int,
+                },
+                FieldDecl {
+                    name: "y".into(),
+                    ty: BaseType::Int,
+                },
+                FieldDecl {
+                    name: "key".into(),
+                    ty: BaseType::Str,
+                },
+            ],
+        },
     ]
 }
 
@@ -154,6 +179,7 @@ pub enum Eff {
     Cli,
     Clock,
     Fs,
+    Gui,
     Http,
     HumanApproval,
     Infer,
@@ -161,6 +187,7 @@ pub enum Eff {
     Net,
     Proc,
     Sql,
+    Tui,
 }
 
 impl Eff {
@@ -177,6 +204,8 @@ impl Eff {
             Eff::Proc => 8,
             Eff::Sql => 9,
             Eff::Http => 10,
+            Eff::Tui => 11,
+            Eff::Gui => 12,
         }
     }
 }
@@ -206,6 +235,10 @@ pub enum EffOp {
     SqlExec,
     SqlQuery,
     HttpServe,
+    TuiRender,
+    TuiPollKey,
+    GuiRenderFrame,
+    GuiRun,
 }
 
 impl EffOp {
@@ -234,6 +267,10 @@ impl EffOp {
             EffOp::SqlExec => 20,
             EffOp::SqlQuery => 21,
             EffOp::HttpServe => 22,
+            EffOp::TuiRender => 23,
+            EffOp::TuiPollKey => 24,
+            EffOp::GuiRenderFrame => 25,
+            EffOp::GuiRun => 26,
         }
     }
 
@@ -257,6 +294,8 @@ impl EffOp {
             EffOp::ProcExec => Eff::Proc,
             EffOp::SqlExec | EffOp::SqlQuery => Eff::Sql,
             EffOp::HttpServe => Eff::Http,
+            EffOp::TuiRender | EffOp::TuiPollKey => Eff::Tui,
+            EffOp::GuiRenderFrame | EffOp::GuiRun => Eff::Gui,
         }
     }
 }
@@ -339,6 +378,18 @@ pub enum CapType {
         bind: String,
         routes: Vec<String>,
     },
+    TuiCap {
+        max_fps: u64,
+        allow_input: bool,
+        title: String,
+    },
+    GuiCap {
+        title: String,
+        width: u32,
+        height: u32,
+        max_fps: u64,
+        allow_input: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +458,30 @@ pub enum StdOp {
     JsonArrayLen,
     JsonArrayGet,
     Blake3,
+    MathAbs,
+    MathMin,
+    MathMax,
+    MathClamp,
+    MathPow,
+    Base64Encode,
+    Base64Decode,
+    HexEncode,
+    UrlEncode,
+    RegexMatch,
+    RegexReplace,
+    RegexFind,
+    TimeIso,
+    PathJoin,
+    PathBasename,
+    PathDirname,
+    PathExt,
+    MapGet,
+    MapSet,
+    MapHas,
+    MapKeys,
+    JsonArrayPush,
+    ListReverse,
+    ListConcat,
 }
 
 impl StdOp {
@@ -436,6 +511,30 @@ impl StdOp {
             StdOp::JsonArrayLen => 21,
             StdOp::JsonArrayGet => 22,
             StdOp::Blake3 => 23,
+            StdOp::MathAbs => 24,
+            StdOp::MathMin => 25,
+            StdOp::MathMax => 26,
+            StdOp::MathClamp => 27,
+            StdOp::MathPow => 28,
+            StdOp::Base64Encode => 29,
+            StdOp::Base64Decode => 30,
+            StdOp::HexEncode => 31,
+            StdOp::UrlEncode => 32,
+            StdOp::RegexMatch => 33,
+            StdOp::RegexReplace => 34,
+            StdOp::RegexFind => 35,
+            StdOp::TimeIso => 36,
+            StdOp::PathJoin => 37,
+            StdOp::PathBasename => 38,
+            StdOp::PathDirname => 39,
+            StdOp::PathExt => 40,
+            StdOp::MapGet => 41,
+            StdOp::MapSet => 42,
+            StdOp::MapHas => 43,
+            StdOp::MapKeys => 44,
+            StdOp::JsonArrayPush => 45,
+            StdOp::ListReverse => 46,
+            StdOp::ListConcat => 47,
         }
     }
 }
@@ -530,6 +629,11 @@ pub enum Expr {
         reason: Box<Expr>,
     },
     PerformHttpServe {
+        cap_var: String,
+        handler_fn: String,
+        handler_caps: Vec<Expr>,
+    },
+    PerformGuiRun {
         cap_var: String,
         handler_fn: String,
         handler_caps: Vec<Expr>,
@@ -861,6 +965,42 @@ impl CapType {
                     && rc
                         .iter()
                         .all(|r| rp.iter().any(|pr| route_matches(r, pr)))
+            }
+            (
+                CapType::TuiCap {
+                    max_fps: fc,
+                    allow_input: ic,
+                    ..
+                },
+                CapType::TuiCap {
+                    max_fps: fp,
+                    allow_input: ip,
+                    ..
+                },
+            ) => *fc > 0 && fc <= fp && (!*ic || *ip),
+            (
+                CapType::GuiCap {
+                    width: wc,
+                    height: hc,
+                    max_fps: fc,
+                    allow_input: ic,
+                    ..
+                },
+                CapType::GuiCap {
+                    width: wp,
+                    height: hp,
+                    max_fps: fp,
+                    allow_input: ip,
+                    ..
+                },
+            ) => {
+                *wc > 0
+                    && wc <= wp
+                    && *hc > 0
+                    && hc <= hp
+                    && *fc > 0
+                    && fc <= fp
+                    && (!*ic || *ip)
             }
             _ => false,
         }

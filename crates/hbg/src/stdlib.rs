@@ -2,6 +2,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use base64::Engine as _;
+use regex::Regex;
 use rusqlite::{params_from_iter, types::ValueRef, Connection};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
@@ -13,6 +15,30 @@ fn err(code: &str, msg: impl Into<String>) -> RuntimeError {
         code: code.to_string(),
         message: msg.into(),
     }
+}
+
+/// Converts Unix epoch seconds (UTC) into ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` using civil-from-days.
+fn unix_secs_to_iso8601(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian calendar)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Evaluates pure standard library operations while strictly preserving taint lattice monotonicity:
@@ -190,6 +216,22 @@ pub fn eval_stdop(op: StdOp, args: Vec<Value>) -> Result<Value, RuntimeError> {
             let needle = &args[1].kind;
             ValueKind::Bool(items.iter().any(|it| &it.kind == needle))
         }
+        StdOp::ListReverse => {
+            let ValueKind::List(mut items) = args[0].kind.clone() else {
+                return Err(err("E_TYPE_MISMATCH", "std 'list-reverse' expects List"));
+            };
+            items.reverse();
+            ValueKind::List(items)
+        }
+        StdOp::ListConcat => {
+            let (ValueKind::List(mut a), ValueKind::List(b)) =
+                (args[0].kind.clone(), args[1].kind.clone())
+            else {
+                return Err(err("E_TYPE_MISMATCH", "std 'list-concat' expects (List, List)"));
+            };
+            a.extend(b);
+            ValueKind::List(a)
+        }
         StdOp::JsonGet => {
             let (ValueKind::Str(raw), ValueKind::Str(path)) = (&args[0].kind, &args[1].kind) else {
                 return Err(err("E_TYPE_MISMATCH", "std 'json-get' expects (Str, Str)"));
@@ -319,11 +361,246 @@ pub fn eval_stdop(op: StdOp, args: Vec<Value>) -> Result<Value, RuntimeError> {
             };
             ValueKind::Str(out)
         }
+        StdOp::JsonArrayPush => {
+            let (ValueKind::Str(arr_raw), ValueKind::Str(item_raw)) =
+                (&args[0].kind, &args[1].kind)
+            else {
+                return Err(err(
+                    "E_TYPE_MISMATCH",
+                    "std 'json-array-push' expects (json_array_Str, item_json_or_Str)",
+                ));
+            };
+            let mut arr = serde_json::from_str::<JsonValue>(arr_raw)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let elem = serde_json::from_str::<JsonValue>(item_raw)
+                .unwrap_or_else(|_| JsonValue::String(item_raw.clone()));
+            arr.push(elem);
+            let out = serde_json::to_string(&JsonValue::Array(arr))
+                .map_err(|e| err("E_JSON_ERROR", format!("Failed to encode JSON array: {e}")))?;
+            ValueKind::Str(out)
+        }
         StdOp::Blake3 => {
             let ValueKind::Str(s) = &args[0].kind else {
                 return Err(err("E_TYPE_MISMATCH", "std 'blake3' expects Str"));
             };
             ValueKind::Str(blake3::hash(s.as_bytes()).to_hex().to_string())
+        }
+        StdOp::MathAbs => {
+            let ValueKind::Int(n) = &args[0].kind else {
+                return Err(err("E_TYPE_MISMATCH", "std 'math-abs' expects Int"));
+            };
+            ValueKind::Int(n.saturating_abs())
+        }
+        StdOp::MathMin => {
+            let (ValueKind::Int(a), ValueKind::Int(b)) = (&args[0].kind, &args[1].kind) else {
+                return Err(err("E_TYPE_MISMATCH", "std 'math-min' expects (Int, Int)"));
+            };
+            ValueKind::Int((*a).min(*b))
+        }
+        StdOp::MathMax => {
+            let (ValueKind::Int(a), ValueKind::Int(b)) = (&args[0].kind, &args[1].kind) else {
+                return Err(err("E_TYPE_MISMATCH", "std 'math-max' expects (Int, Int)"));
+            };
+            ValueKind::Int((*a).max(*b))
+        }
+        StdOp::MathClamp => {
+            let (ValueKind::Int(x), ValueKind::Int(lo), ValueKind::Int(hi)) =
+                (&args[0].kind, &args[1].kind, &args[2].kind)
+            else {
+                return Err(err("E_TYPE_MISMATCH", "std 'math-clamp' expects (Int, Int, Int)"));
+            };
+            let min_b = (*lo).min(*hi);
+            let max_b = (*lo).max(*hi);
+            ValueKind::Int((*x).clamp(min_b, max_b))
+        }
+        StdOp::MathPow => {
+            let (ValueKind::Int(base), ValueKind::Int(exp)) = (&args[0].kind, &args[1].kind) else {
+                return Err(err("E_TYPE_MISMATCH", "std 'math-pow' expects (Int, Int)"));
+            };
+            if *exp < 0 {
+                ValueKind::Int(0)
+            } else {
+                ValueKind::Int(base.saturating_pow((*exp).min(63) as u32))
+            }
+        }
+        StdOp::Base64Encode => {
+            let ValueKind::Str(s) = &args[0].kind else {
+                return Err(err("E_TYPE_MISMATCH", "std 'base64-encode' expects Str"));
+            };
+            ValueKind::Str(base64::engine::general_purpose::STANDARD.encode(s.as_bytes()))
+        }
+        StdOp::Base64Decode => {
+            let ValueKind::Str(s) = &args[0].kind else {
+                return Err(err("E_TYPE_MISMATCH", "std 'base64-decode' expects Str"));
+            };
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(s.trim().as_bytes())
+                .map_err(|e| err("E_STD_ERROR", format!("Invalid base64 input: {e}")))?;
+            ValueKind::Str(String::from_utf8_lossy(&bytes).to_string())
+        }
+        StdOp::HexEncode => {
+            let ValueKind::Str(s) = &args[0].kind else {
+                return Err(err("E_TYPE_MISMATCH", "std 'hex-encode' expects Str"));
+            };
+            let mut out = String::with_capacity(s.len() * 2);
+            for b in s.as_bytes() {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            ValueKind::Str(out)
+        }
+        StdOp::UrlEncode => {
+            let ValueKind::Str(s) = &args[0].kind else {
+                return Err(err("E_TYPE_MISMATCH", "std 'url-encode' expects Str"));
+            };
+            let mut out = String::with_capacity(s.len());
+            for b in s.as_bytes() {
+                if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+                    out.push(*b as char);
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut out, "%{b:02X}");
+                }
+            }
+            ValueKind::Str(out)
+        }
+        StdOp::RegexMatch => {
+            let (ValueKind::Str(pat), ValueKind::Str(text)) = (&args[0].kind, &args[1].kind) else {
+                return Err(err("E_TYPE_MISMATCH", "std 'regex-match' expects (Str, Str)"));
+            };
+            let re = Regex::new(pat)
+                .map_err(|e| err("E_REGEX_ERROR", format!("Invalid regex '{pat}': {e}")))?;
+            ValueKind::Bool(re.is_match(text))
+        }
+        StdOp::RegexReplace => {
+            let (ValueKind::Str(pat), ValueKind::Str(text), ValueKind::Str(rep)) =
+                (&args[0].kind, &args[1].kind, &args[2].kind)
+            else {
+                return Err(err(
+                    "E_TYPE_MISMATCH",
+                    "std 'regex-replace' expects (Str, Str, Str)",
+                ));
+            };
+            let re = Regex::new(pat)
+                .map_err(|e| err("E_REGEX_ERROR", format!("Invalid regex '{pat}': {e}")))?;
+            ValueKind::Str(re.replace_all(text, rep.as_str()).into_owned())
+        }
+        StdOp::RegexFind => {
+            let (ValueKind::Str(pat), ValueKind::Str(text)) = (&args[0].kind, &args[1].kind) else {
+                return Err(err("E_TYPE_MISMATCH", "std 'regex-find' expects (Str, Str)"));
+            };
+            let re = Regex::new(pat)
+                .map_err(|e| err("E_REGEX_ERROR", format!("Invalid regex '{pat}': {e}")))?;
+            ValueKind::Str(
+                re.find(text)
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_default(),
+            )
+        }
+        StdOp::TimeIso => {
+            let ValueKind::Int(secs) = &args[0].kind else {
+                return Err(err("E_TYPE_MISMATCH", "std 'time-iso' expects Int"));
+            };
+            ValueKind::Str(unix_secs_to_iso8601(*secs))
+        }
+        StdOp::PathJoin => {
+            let (ValueKind::Str(a), ValueKind::Str(b)) = (&args[0].kind, &args[1].kind) else {
+                return Err(err("E_TYPE_MISMATCH", "std 'path-join' expects (Str, Str)"));
+            };
+            let joined = Path::new(a).join(b);
+            ValueKind::Str(joined.to_string_lossy().to_string())
+        }
+        StdOp::PathBasename => {
+            let ValueKind::Str(p) = &args[0].kind else {
+                return Err(err("E_TYPE_MISMATCH", "std 'path-basename' expects Str"));
+            };
+            let name = Path::new(p)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            ValueKind::Str(name)
+        }
+        StdOp::PathDirname => {
+            let ValueKind::Str(p) = &args[0].kind else {
+                return Err(err("E_TYPE_MISMATCH", "std 'path-dirname' expects Str"));
+            };
+            let dir = Path::new(p)
+                .parent()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            ValueKind::Str(dir)
+        }
+        StdOp::PathExt => {
+            let ValueKind::Str(p) = &args[0].kind else {
+                return Err(err("E_TYPE_MISMATCH", "std 'path-ext' expects Str"));
+            };
+            let ext = Path::new(p)
+                .extension()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            ValueKind::Str(ext)
+        }
+        StdOp::MapGet => {
+            let (ValueKind::Str(map_raw), ValueKind::Str(key)) = (&args[0].kind, &args[1].kind)
+            else {
+                return Err(err("E_TYPE_MISMATCH", "std 'map-get' expects (Str, Str)"));
+            };
+            let out = serde_json::from_str::<JsonValue>(map_raw)
+                .ok()
+                .and_then(|v| v.as_object().and_then(|o| o.get(key)).cloned())
+                .map(|v| match v {
+                    JsonValue::String(s) => s,
+                    JsonValue::Null => String::new(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            ValueKind::Str(out)
+        }
+        StdOp::MapSet => {
+            let (ValueKind::Str(map_raw), ValueKind::Str(key), ValueKind::Str(val)) =
+                (&args[0].kind, &args[1].kind, &args[2].kind)
+            else {
+                return Err(err("E_TYPE_MISMATCH", "std 'map-set' expects (Str, Str, Str)"));
+            };
+            let mut obj = serde_json::from_str::<JsonValue>(map_raw)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            obj.insert(key.clone(), JsonValue::String(val.clone()));
+            let out = serde_json::to_string(&JsonValue::Object(obj))
+                .map_err(|e| err("E_JSON_ERROR", format!("Failed to encode map: {e}")))?;
+            ValueKind::Str(out)
+        }
+        StdOp::MapHas => {
+            let (ValueKind::Str(map_raw), ValueKind::Str(key)) = (&args[0].kind, &args[1].kind)
+            else {
+                return Err(err("E_TYPE_MISMATCH", "std 'map-has' expects (Str, Str)"));
+            };
+            let has = serde_json::from_str::<JsonValue>(map_raw)
+                .ok()
+                .and_then(|v| v.as_object().map(|o| o.contains_key(key)))
+                .unwrap_or(false);
+            ValueKind::Bool(has)
+        }
+        StdOp::MapKeys => {
+            let ValueKind::Str(map_raw) = &args[0].kind else {
+                return Err(err("E_TYPE_MISMATCH", "std 'map-keys' expects Str"));
+            };
+            let mut keys: Vec<String> = serde_json::from_str::<JsonValue>(map_raw)
+                .ok()
+                .and_then(|v| v.as_object().map(|o| o.keys().cloned().collect()))
+                .unwrap_or_default();
+            keys.sort();
+            ValueKind::List(
+                keys.into_iter()
+                    .map(|k| Value {
+                        kind: ValueKind::Str(k),
+                        taint: agg_taint,
+                    })
+                    .collect(),
+            )
         }
     };
 

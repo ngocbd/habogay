@@ -11,13 +11,15 @@ use crate::bridge::{
     BreakGlassAuditEvent, HostBridge, InferRequest, LocalMockBridge, McpCallRequest,
 };
 use crate::check::check_module;
+use crate::gpu_gui::{render_frame_offscreen, run_gui_app};
 use crate::hash::{hash_checkpoint_payload, hash_module};
 use crate::stdlib::{
     eval_stdop, exec_linux_proc, exec_live_http_get, exec_live_http_post, exec_sqlite_query,
     exec_sqlite_write,
 };
+use crate::tui::TuiRuntime;
 
-/// Execution configuration controlling live OS networking/clock, CLI arguments, and HTTP serving.
+/// Execution configuration controlling live OS networking/clock, CLI arguments, HTTP serving, TUI, and GPU GUI.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeConfig {
     /// When `true`, `Net` uses real HTTP via `ureq` and `Clock` uses real `SystemTime::now()`.
@@ -31,6 +33,10 @@ pub struct RuntimeConfig {
     pub http_max_requests: Option<usize>,
     /// Suppress direct stdout/stderr printing for `cli-print`/`cli-eprint` (trace still recorded).
     pub quiet_cli: bool,
+    /// Force headless offscreen rendering for TUI (`TestBackend`) and GPU GUI (`wgpu` offscreen texture).
+    pub headless: bool,
+    /// Optional scripted key sequence for deterministic TUI runs/tests.
+    pub tui_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +203,17 @@ pub enum TraceEvent {
         bind: String,
         requests_handled: usize,
     },
+    TuiRender {
+        frame_index: usize,
+    },
+    GuiFrame {
+        backend: String,
+        quads: usize,
+        render_us: u64,
+    },
+    GuiRun {
+        title: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,6 +300,14 @@ pub enum Frame {
         caps: RuntimeCaps,
     },
     HttpServeCaps {
+        cap_var: String,
+        handler_fn: String,
+        evaluated: Vec<Value>,
+        rest: Vec<Expr>,
+        env: RuntimeEnv,
+        caps: RuntimeCaps,
+    },
+    GuiRunCaps {
         cap_var: String,
         handler_fn: String,
         evaluated: Vec<Value>,
@@ -388,6 +413,7 @@ struct Machine {
     next_cont_id: u64,
     trace: Vec<TraceEvent>,
     config: RuntimeConfig,
+    tui: TuiRuntime,
 }
 
 enum StepMode {
@@ -941,6 +967,37 @@ impl Machine {
                             };
                         }
                     }
+                    Expr::PerformGuiRun {
+                        cap_var,
+                        handler_fn,
+                        mut handler_caps,
+                    } => {
+                        if handler_caps.is_empty() {
+                            let summary = self.exec_gui_run(
+                                &cap_var,
+                                &handler_fn,
+                                Vec::new(),
+                                &caps,
+                                bridge,
+                            )?;
+                            mode = StepMode::Apply(Value::trusted(ValueKind::Str(summary)));
+                        } else {
+                            let first = handler_caps.remove(0);
+                            kont.push(Frame::GuiRunCaps {
+                                cap_var,
+                                handler_fn,
+                                evaluated: Vec::new(),
+                                rest: handler_caps,
+                                env: env.clone(),
+                                caps: caps.clone(),
+                            });
+                            mode = StepMode::Eval {
+                                expr: first,
+                                env,
+                                caps,
+                            };
+                        }
+                    }
                     Expr::Handle {
                         body,
                         ret_var,
@@ -1125,6 +1182,41 @@ impl Machine {
                             } else {
                                 let next = rest.remove(0);
                                 kont.push(Frame::HttpServeCaps {
+                                    cap_var,
+                                    handler_fn,
+                                    evaluated,
+                                    rest,
+                                    env: env.clone(),
+                                    caps: caps.clone(),
+                                });
+                                mode = StepMode::Eval {
+                                    expr: next,
+                                    env,
+                                    caps,
+                                };
+                            }
+                        }
+                        Frame::GuiRunCaps {
+                            cap_var,
+                            handler_fn,
+                            mut evaluated,
+                            mut rest,
+                            env,
+                            caps,
+                        } => {
+                            evaluated.push(val);
+                            if rest.is_empty() {
+                                let summary = self.exec_gui_run(
+                                    &cap_var,
+                                    &handler_fn,
+                                    evaluated,
+                                    &caps,
+                                    bridge,
+                                )?;
+                                mode = StepMode::Apply(Value::trusted(ValueKind::Str(summary)));
+                            } else {
+                                let next = rest.remove(0);
+                                kont.push(Frame::GuiRunCaps {
                                     cap_var,
                                     handler_fn,
                                     evaluated,
@@ -2480,14 +2572,240 @@ impl Machine {
                     Ok(Value::untrusted(ValueKind::Str(json)))
                 }
             }
+            EffOp::TuiRender => {
+                let CapType::TuiCap { title, max_fps, .. } = cap else {
+                    return Err(err("E_CAP_MISSING", "tui-render requires TuiCap"));
+                };
+                if *max_fps == 0 {
+                    return Err(err("E_CAP_SCOPE_VIOLATION", "TuiCap max-fps must be > 0"));
+                }
+                let Some(Value {
+                    kind: ValueKind::Str(scene_json),
+                    taint: scene_taint,
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "tui-render scene_json must be Str"));
+                };
+                if *scene_taint != Taint::Trusted {
+                    return Err(err(
+                        "E_TAINT_SINK_VIOLATION",
+                        "Untrusted TUI scene blocked at runtime tui-render sink",
+                    ));
+                }
+                let rendered = self.tui.render_scene(title, scene_json)?;
+                self.trace.push(TraceEvent::TuiRender {
+                    frame_index: self.tui.frames_rendered,
+                });
+                Ok(Value::trusted(ValueKind::Str(rendered)))
+            }
+            EffOp::TuiPollKey => {
+                let CapType::TuiCap { allow_input, .. } = cap else {
+                    return Err(err("E_CAP_MISSING", "tui-poll-key requires TuiCap"));
+                };
+                if !allow_input {
+                    return Err(err(
+                        "E_CAP_SCOPE_VIOLATION",
+                        "TuiCap does not allow keyboard input",
+                    ));
+                }
+                let Some(Value {
+                    kind: ValueKind::Int(ms),
+                    ..
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "tui-poll-key timeout_ms must be Int"));
+                };
+                let key = self.tui.poll_key((*ms).max(0) as u64)?;
+                Ok(Value::untrusted(ValueKind::Str(key)))
+            }
+            EffOp::GuiRenderFrame => {
+                let CapType::GuiCap {
+                    width,
+                    height,
+                    max_fps,
+                    ..
+                } = cap
+                else {
+                    return Err(err("E_CAP_MISSING", "gui-render-frame requires GuiCap"));
+                };
+                if *width == 0 || *height == 0 || *max_fps == 0 {
+                    return Err(err(
+                        "E_CAP_SCOPE_VIOLATION",
+                        "GuiCap width, height, and max-fps must be > 0",
+                    ));
+                }
+                let Some(Value {
+                    kind: ValueKind::Str(scene_json),
+                    taint: scene_taint,
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "gui-render-frame scene_json must be Str"));
+                };
+                if *scene_taint != Taint::Trusted {
+                    return Err(err(
+                        "E_TAINT_SINK_VIOLATION",
+                        "Untrusted GUI scene blocked at runtime gui-render-frame sink",
+                    ));
+                }
+                let telemetry = render_frame_offscreen(*width, *height, scene_json)?;
+                self.trace.push(TraceEvent::GuiFrame {
+                    backend: telemetry.backend.clone(),
+                    quads: telemetry.quads,
+                    render_us: telemetry.render_us,
+                });
+                let json_out = serde_json::to_string(&telemetry)
+                    .map_err(|e| err("E_JSON_ERROR", format!("Telemetry JSON error: {e}")))?;
+                Ok(Value::trusted(ValueKind::Str(json_out)))
+            }
             EffOp::RequestApproval
             | EffOp::RequestCapGrant
             | EffOp::Infer
-            | EffOp::HttpServe => Err(err(
+            | EffOp::HttpServe
+            | EffOp::GuiRun => Err(err(
                 "E_INTERNAL",
                 "Effect should have been intercepted before builtin dispatch",
             )),
         }
+    }
+
+    fn exec_gui_run(
+        &mut self,
+        cap_var: &str,
+        handler_fn: &str,
+        handler_cap_vals: Vec<Value>,
+        caps: &RuntimeCaps,
+        bridge: &mut dyn HostBridge,
+    ) -> Result<String, RuntimeError> {
+        let Some(CapType::GuiCap {
+            title,
+            width,
+            height,
+            max_fps,
+            allow_input,
+        }) = caps.get(cap_var).cloned()
+        else {
+            return Err(err(
+                "E_CAP_MISSING",
+                format!("Missing GuiCap '{cap_var}'"),
+            ));
+        };
+        if width == 0 || height == 0 || max_fps == 0 {
+            return Err(err(
+                "E_CAP_SCOPE_VIOLATION",
+                "GuiCap width, height, and max-fps must be > 0",
+            ));
+        }
+        let Some(handler_decl) = self.functions.get(handler_fn).cloned() else {
+            return Err(err(
+                "E_UNBOUND_VAR",
+                format!("Unknown GUI handler '{handler_fn}'"),
+            ));
+        };
+        if handler_cap_vals.len() != handler_decl.caps.len() {
+            return Err(err(
+                "E_CAP_MISSING",
+                "GUI handler capability count mismatch",
+            ));
+        }
+
+        let mut handler_caps = RuntimeCaps::new();
+        for (cp, provided_val) in handler_decl.caps.iter().zip(handler_cap_vals.iter()) {
+            let ValueKind::Cap(ref provided_cap) = provided_val.kind else {
+                return Err(err(
+                    "E_CAP_MISSING",
+                    "Expected capability argument for gui-run handler",
+                ));
+            };
+            if !cp.cap.attenuates(provided_cap) {
+                return Err(err(
+                    "E_CAP_SCOPE_VIOLATION",
+                    format!(
+                        "Capability {:?} does not satisfy GUI handler requirement {:?}",
+                        provided_cap, cp.cap
+                    ),
+                ));
+            }
+            handler_caps.insert(cp.name.clone(), cp.cap.clone());
+        }
+
+        let module_name = self.module_name.clone();
+        let program_hash = self.program_hash.clone();
+        let schemas = self.schemas.clone();
+        let functions = self.functions.clone();
+        let config = self.config.clone();
+
+        let summary = run_gui_app(
+            &title,
+            width,
+            height,
+            allow_input,
+            config.headless,
+            |ev| {
+                let mut ev_fields = BTreeMap::new();
+                ev_fields.insert("kind".into(), Value::untrusted(ValueKind::Str(ev.kind)));
+                ev_fields.insert("target".into(), Value::untrusted(ValueKind::Str(ev.target)));
+                ev_fields.insert("x".into(), Value::untrusted(ValueKind::Int(ev.x)));
+                ev_fields.insert("y".into(), Value::untrusted(ValueKind::Int(ev.y)));
+                ev_fields.insert("key".into(), Value::untrusted(ValueKind::Str(ev.key)));
+                let ev_val = Value::untrusted(ValueKind::Record {
+                    schema: "GuiEvent".into(),
+                    fields: ev_fields,
+                });
+
+                let mut env = RuntimeEnv::new();
+                env.insert(handler_decl.params[0].name.clone(), ev_val);
+
+                let mut ev_machine = Machine {
+                    module_name: module_name.clone(),
+                    entry_fn: handler_fn.to_string(),
+                    program_hash: program_hash.clone(),
+                    schemas: schemas.clone(),
+                    functions: functions.clone(),
+                    llm_remaining: BTreeMap::new(),
+                    bg_remaining: BTreeMap::new(),
+                    cont_store: BTreeMap::new(),
+                    next_cont_id: 1,
+                    trace: Vec::new(),
+                    config: config.clone(),
+                    tui: TuiRuntime::new(true, Vec::new()),
+                };
+
+                match ev_machine.run(
+                    StepMode::Eval {
+                        expr: handler_decl.body.clone(),
+                        env,
+                        caps: handler_caps.clone(),
+                    },
+                    Vec::new(),
+                    &handler_caps,
+                    None,
+                    bridge,
+                )? {
+                    EvalOutcome::Completed { value, .. } => {
+                        if value.taint != Taint::Trusted {
+                            return Err(err(
+                                "E_TAINT_SINK_VIOLATION",
+                                "Untrusted GPU GUI scene returned by handler",
+                            ));
+                        }
+                        let ValueKind::Str(scene) = value.kind else {
+                            return Err(err(
+                                "E_TYPE_MISMATCH",
+                                "GUI handler must return Str scene JSON",
+                            ));
+                        };
+                        Ok(scene)
+                    }
+                    EvalOutcome::Suspended { .. } => Err(err(
+                        "E_GUI_SUSPEND",
+                        "Durable suspension inside GUI frame callback is not supported",
+                    )),
+                }
+            },
+        )?;
+
+        self.trace.push(TraceEvent::GuiRun { title });
+        Ok(summary)
     }
 
     fn exec_http_serve(
@@ -2635,6 +2953,7 @@ impl Machine {
                 next_cont_id: 1,
                 trace: Vec::new(),
                 config: self.config.clone(),
+                tui: TuiRuntime::new(true, Vec::new()),
             };
 
             let outcome = req_machine.run(
@@ -2852,6 +3171,7 @@ pub fn eval_pure_expr(expr: &Expr) -> Result<Value, RuntimeError> {
         next_cont_id: 1,
         trace: Vec::new(),
         config: RuntimeConfig::default(),
+        tui: TuiRuntime::new(true, Vec::new()),
     };
     let mut bridge = LocalMockBridge;
     match machine.run(
@@ -2946,6 +3266,7 @@ pub fn run_module_with_config(
         caps.insert(c.name.clone(), c.cap.clone());
     }
 
+    let tui = TuiRuntime::new(config.headless, config.tui_keys.clone());
     let mut machine = Machine {
         module_name: module.name.clone(),
         entry_fn: "main".into(),
@@ -2958,6 +3279,7 @@ pub fn run_module_with_config(
         next_cont_id: 1,
         trace: Vec::new(),
         config,
+        tui,
     };
 
     machine.run(
@@ -3073,6 +3395,7 @@ pub fn resume_checkpoint_with_bridge(
         next_cont_id: payload.continuation.next_cont_id,
         trace,
         config: RuntimeConfig::default(),
+        tui: TuiRuntime::new(true, Vec::new()),
     };
 
     machine.run(

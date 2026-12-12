@@ -1,0 +1,46 @@
+; Habogay Standard Library: std/strings.hbg
+
+(module std_strings
+  (fn str_is_blank
+    (params (s Str@Trusted))
+    (caps)
+    (eff)
+    (ret Bool@Trusted)
+    (binop == (std str-len (std str-trim s)) 0))
+
+  (fn str_truncate
+    (params (s Str@Trusted) (max_len Int@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (if (binop <= (std str-len s) max_len)
+      s
+      (binop concat (std str-slice s 0 max_len) "...")))
+
+  (fn str_repeat
+    (params (s Str@Trusted) (count Int@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (let ((go (fix loop ((n Int@Trusted) (acc Str@Trusted)) Str@Trusted
+                (if (binop <= n 0)
+                  acc
+                  (call loop (binop - n 1) (binop concat acc s))))))
+      (call go count "")))
+
+  (fn str_pad_right
+    (params (s Str@Trusted) (width Int@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (let ((diff (binop - width (std str-len s))))
+      (if (binop <= diff 0)
+        s
+        (binop concat s (call str_repeat " " diff)))))
+
+  (fn str_lines
+    (params (s Str@Trusted))
+    (caps)
+    (eff)
+    (ret List<Str>@Trusted)
+    (std str-split s "\n")))

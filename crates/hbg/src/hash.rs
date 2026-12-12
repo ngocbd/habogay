@@ -184,6 +184,30 @@ fn encode_cap_type(buf: &mut Vec<u8>, cap: &CapType) {
                 push_str(buf, &r);
             }
         }
+        CapType::TuiCap {
+            max_fps,
+            allow_input,
+            title,
+        } => {
+            buf.push(0x0C);
+            push_u64(buf, *max_fps);
+            buf.push(u8::from(*allow_input));
+            push_str(buf, title);
+        }
+        CapType::GuiCap {
+            title,
+            width,
+            height,
+            max_fps,
+            allow_input,
+        } => {
+            buf.push(0x0D);
+            push_str(buf, title);
+            push_u32(buf, *width);
+            push_u32(buf, *height);
+            push_u64(buf, *max_fps);
+            buf.push(u8::from(*allow_input));
+        }
     }
 }
 
@@ -444,6 +468,19 @@ impl<'a> Normalizer<'a> {
                 handler_caps,
             } => {
                 buf.push(0x37);
+                self.encode_var_ref(buf, cap_var);
+                self.encode_var_ref(buf, handler_fn);
+                push_u32(buf, handler_caps.len() as u32);
+                for c in handler_caps {
+                    self.encode_expr(buf, c);
+                }
+            }
+            Expr::PerformGuiRun {
+                cap_var,
+                handler_fn,
+                handler_caps,
+            } => {
+                buf.push(0x38);
                 self.encode_var_ref(buf, cap_var);
                 self.encode_var_ref(buf, handler_fn);
                 push_u32(buf, handler_caps.len() as u32);

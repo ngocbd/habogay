@@ -1,0 +1,56 @@
+; Ultra-Fast Direct-GPU GUI Application written 100% in Habogay.
+; Powered by `wgpu` (Vulkan/OpenGL/Metal/DX12) + `winit` (Wayland/X11) with a single-draw-call
+; instanced WGSL Signed Distance Field (SDF) + GPU Bitmap Font Atlas pipeline.
+;
+; Run native GPU window on Linux desktop (X11/Wayland):
+;   hbg run --live examples/12_gpu_gui_app.hbg
+; Run headless GPU offscreen render + scripted click test:
+;   HBG_GUI_EVENTS="click:btn_boost;key:r" hbg run --headless examples/12_gpu_gui_app.hbg
+
+(module gpu_studio_app
+  (import "std/gui.hbg")
+
+  (fn render_scene
+    (params (ev GuiEvent@Untrusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (let ((kind   (sanitize :policy "alnum-ident" (if (binop == (get ev kind) "") "init" (get ev kind))))
+          (target (sanitize :policy "strict-text" (get ev target)))
+          (pct    (if (binop == target "btn_boost") 96 68))
+          (status (if (binop == target "btn_boost")
+                    "BOOST ACTIVE: 144 FPS DIRECT GPU"
+                    (binop concat "READY | LAST EVENT: " kind)))
+          (bg_btn (if (binop == target "btn_boost") "#16a34a" "#2563eb"))
+          (p_main (call gui_panel "main_panel" 32 32 736 436 "#1e293b" "#38bdf8" "HABOGAY DIRECT-GPU GUI"))
+          (lbl1   (call gui_label "lbl_status" 56 104 status "#e2e8f0" 2))
+          (lbl2   (call gui_label "lbl_sub" 56 144 "SINGLE-DRAW WGSL SDF + FONT ATLAS PIPELINE" "#94a3b8" 1))
+          (prog   (call gui_progress "gpu_bar" 56 184 688 28 pct "#22c55e" "#334155"))
+          (btn1   (call gui_button "btn_boost" 56 248 260 52 "BOOST GPU" bg_btn "#ffffff"))
+          (btn2   (call gui_button "btn_reset" 340 248 260 52 "RESET VIEW" "#475569" "#ffffff"))
+          (card1  (call gui_panel "card_ocap" 56 328 320 112 "#0f172a" "#22c55e" "OCAP: VERIFIED"))
+          (card2  (call gui_panel "card_taint" 404 328 340 112 "#0f172a" "#f59e0b" "TAINT: ENFORCED"))
+          (nodes  (std json-array-push
+                    (std json-array-push
+                      (std json-array-push
+                        (std json-array-push
+                          (std json-array-push
+                            (std json-array-push
+                              (std json-array-push
+                                (std json-array-push "[]" p_main)
+                                lbl1)
+                              lbl2)
+                            prog)
+                          btn1)
+                        btn2)
+                      card1)
+                    card2)))
+      (call gui_scene "#0b1120" nodes)))
+
+  (fn main
+    (params)
+    (caps
+      (gui (GuiCap :title "Habogay Direct-GPU Studio" :width 800 :height 500 :max-fps 144 :allow-input true)))
+    (eff Gui)
+    (ret Str@Trusted)
+    (perform Gui gui-run gui render_scene)))

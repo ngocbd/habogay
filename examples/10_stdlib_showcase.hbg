@@ -1,0 +1,35 @@
+; Habogay v3.0 Standard Library Showcase
+; Demonstrates embedded `std/*` imports plus native taint-preserving stdlib ops:
+; math, strings, regex, base64, hex, url-encode, ISO-8601 time, path, JSON map, and lists.
+
+(module stdlib_showcase
+  (import "std/math.hbg")
+  (import "std/strings.hbg")
+  (import "std/json.hbg")
+
+  (fn main
+    (params)
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (let ((clamped  (call math_clamp 250 0 100))
+          (even_ok  (call math_is_even clamped))
+          (b64      (std base64-encode "habogay-v3"))
+          (decoded  (std base64-decode b64))
+          (iso      (std time-iso 1765425600))
+          (matched  (std regex-match "^hbg-[0-9]+$" "hbg-2026"))
+          (redacted (std regex-replace "[0-9]+" "order-98765" "XXXX"))
+          (joined   (std path-join "/var/log/habogay" "audit.jsonl"))
+          (base     (std path-basename joined))
+          (m1       (std map-set (call json_empty_map) "lang" decoded))
+          (m2       (std map-set m1 "file" base))
+          (padded   (call str_pad_right "OK" 4)))
+      (std json-obj
+        "clamped" clamped
+        "even" even_ok
+        "decoded" decoded
+        "iso" iso
+        "regex_ok" matched
+        "redacted" redacted
+        "map_file" (std map-get m2 "file")
+        "padded" padded))))

@@ -545,6 +545,8 @@ fn parse_eff(sexpr: &SExpr) -> Result<Eff, ParseError> {
         "Proc" => Ok(Eff::Proc),
         "Sql" => Ok(Eff::Sql),
         "Http" => Ok(Eff::Http),
+        "Tui" => Ok(Eff::Tui),
+        "Gui" => Ok(Eff::Gui),
         other => Err(err_at(sexpr, format!("Unknown effect label '{other}'"))),
     }
 }
@@ -574,6 +576,10 @@ fn parse_eff_op(sexpr: &SExpr) -> Result<EffOp, ParseError> {
         "sql-exec" => Ok(EffOp::SqlExec),
         "sql-query" => Ok(EffOp::SqlQuery),
         "http-serve" => Ok(EffOp::HttpServe),
+        "tui-render" => Ok(EffOp::TuiRender),
+        "tui-poll-key" => Ok(EffOp::TuiPollKey),
+        "gui-render-frame" => Ok(EffOp::GuiRenderFrame),
+        "gui-run" => Ok(EffOp::GuiRun),
         other => Err(err_at(sexpr, format!("Unknown effect operation '{other}'"))),
     }
 }
@@ -801,6 +807,60 @@ fn parse_cap_type(sexpr: &SExpr) -> Result<CapType, ParseError> {
             }
             Ok(CapType::HttpServerCap { bind, routes })
         }
+        "TuiCap" => {
+            if items.len() != 7
+                || expect_atom(&items[1])? != ":max-fps"
+                || expect_atom(&items[3])? != ":allow-input"
+                || expect_atom(&items[5])? != ":title"
+            {
+                return Err(err_at(
+                    sexpr,
+                    "Expected (TuiCap :max-fps <int> :allow-input true|false :title \"...\")",
+                ));
+            }
+            let max_fps: u64 = expect_atom(&items[2])?
+                .parse()
+                .map_err(|_| err_at(&items[2], "Expected positive integer for :max-fps"))?;
+            let allow_input = parse_bool_atom(&items[4])?;
+            let title = expect_str(&items[6])?.to_string();
+            Ok(CapType::TuiCap {
+                max_fps,
+                allow_input,
+                title,
+            })
+        }
+        "GuiCap" => {
+            if items.len() != 11
+                || expect_atom(&items[1])? != ":title"
+                || expect_atom(&items[3])? != ":width"
+                || expect_atom(&items[5])? != ":height"
+                || expect_atom(&items[7])? != ":max-fps"
+                || expect_atom(&items[9])? != ":allow-input"
+            {
+                return Err(err_at(
+                    sexpr,
+                    "Expected (GuiCap :title \"...\" :width <int> :height <int> :max-fps <int> :allow-input true|false)",
+                ));
+            }
+            let title = expect_str(&items[2])?.to_string();
+            let width: u32 = expect_atom(&items[4])?
+                .parse()
+                .map_err(|_| err_at(&items[4], "Expected positive integer for :width"))?;
+            let height: u32 = expect_atom(&items[6])?
+                .parse()
+                .map_err(|_| err_at(&items[6], "Expected positive integer for :height"))?;
+            let max_fps: u64 = expect_atom(&items[8])?
+                .parse()
+                .map_err(|_| err_at(&items[8], "Expected positive integer for :max-fps"))?;
+            let allow_input = parse_bool_atom(&items[10])?;
+            Ok(CapType::GuiCap {
+                title,
+                width,
+                height,
+                max_fps,
+                allow_input,
+            })
+        }
         other => Err(err_at(&items[0], format!("Unknown capability type '{other}'"))),
     }
 }
@@ -845,12 +905,36 @@ fn parse_stdop(sexpr: &SExpr) -> Result<StdOp, ParseError> {
         "list-push" => Ok(StdOp::ListPush),
         "list-join" => Ok(StdOp::ListJoin),
         "list-contains" => Ok(StdOp::ListContains),
+        "list-reverse" => Ok(StdOp::ListReverse),
+        "list-concat" => Ok(StdOp::ListConcat),
         "json-get" => Ok(StdOp::JsonGet),
         "json-obj" => Ok(StdOp::JsonObj),
         "json-escape" => Ok(StdOp::JsonEscape),
         "json-array-len" => Ok(StdOp::JsonArrayLen),
         "json-array-get" => Ok(StdOp::JsonArrayGet),
+        "json-array-push" => Ok(StdOp::JsonArrayPush),
         "blake3" => Ok(StdOp::Blake3),
+        "math-abs" => Ok(StdOp::MathAbs),
+        "math-min" => Ok(StdOp::MathMin),
+        "math-max" => Ok(StdOp::MathMax),
+        "math-clamp" => Ok(StdOp::MathClamp),
+        "math-pow" => Ok(StdOp::MathPow),
+        "base64-encode" => Ok(StdOp::Base64Encode),
+        "base64-decode" => Ok(StdOp::Base64Decode),
+        "hex-encode" => Ok(StdOp::HexEncode),
+        "url-encode" => Ok(StdOp::UrlEncode),
+        "regex-match" => Ok(StdOp::RegexMatch),
+        "regex-replace" => Ok(StdOp::RegexReplace),
+        "regex-find" => Ok(StdOp::RegexFind),
+        "time-iso" => Ok(StdOp::TimeIso),
+        "path-join" => Ok(StdOp::PathJoin),
+        "path-basename" => Ok(StdOp::PathBasename),
+        "path-dirname" => Ok(StdOp::PathDirname),
+        "path-ext" => Ok(StdOp::PathExt),
+        "map-get" => Ok(StdOp::MapGet),
+        "map-set" => Ok(StdOp::MapSet),
+        "map-has" => Ok(StdOp::MapHas),
+        "map-keys" => Ok(StdOp::MapKeys),
         other => Err(err_at(sexpr, format!("Unknown stdlib operation '{other}'"))),
     }
 }
@@ -1084,6 +1168,24 @@ fn parse_expr(sexpr: &SExpr) -> Result<Expr, ParseError> {
                             handler_caps.push(parse_expr(c)?);
                         }
                         Ok(Expr::PerformHttpServe {
+                            cap_var,
+                            handler_fn,
+                            handler_caps,
+                        })
+                    } else if eff == Eff::Gui && op == EffOp::GuiRun {
+                        if items.len() < 5 {
+                            return Err(err_at(
+                                sexpr,
+                                "Expected (perform Gui gui-run <gui-cap> <handler-fn> <cap-arg>*)",
+                            ));
+                        }
+                        let cap_var = expect_atom(&items[3])?.to_string();
+                        let handler_fn = expect_atom(&items[4])?.to_string();
+                        let mut handler_caps = Vec::new();
+                        for c in &items[5..] {
+                            handler_caps.push(parse_expr(c)?);
+                        }
+                        Ok(Expr::PerformGuiRun {
                             cap_var,
                             handler_fn,
                             handler_caps,

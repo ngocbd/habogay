@@ -1536,7 +1536,98 @@ impl<'a> Checker<'a> {
                             Some((TaintedType::untrusted(BaseType::Str), effs))
                         }
                     }
-                    EffOp::Infer | EffOp::RequestCapGrant | EffOp::HttpServe => {
+                    EffOp::TuiRender => {
+                        if args.len() != 2 {
+                            self.emit("E_TYPE_MISMATCH", "tui-render expects (cap, scene_json)");
+                            return None;
+                        }
+                        self.require_trusted_pc(pc, "tui-render");
+                        let CapType::TuiCap { max_fps, .. } = cap else {
+                            self.emit("E_CAP_MISSING", "tui-render requires TuiCap");
+                            return None;
+                        };
+                        if max_fps == 0 {
+                            self.emit("E_CAP_SCOPE_VIOLATION", "TuiCap max-fps must be > 0");
+                            return None;
+                        }
+                        let (scene_ty, se) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        effs.extend(se);
+                        if scene_ty.base != BaseType::Str {
+                            self.emit("E_TYPE_MISMATCH", "tui-render scene_json must be Str");
+                            return None;
+                        }
+                        if scene_ty.taint != Taint::Trusted {
+                            self.emit(
+                                "E_TAINT_SINK_VIOLATION",
+                                "Untrusted TUI scene blocked at 'tui-render' sink (prevents ANSI/OSC escape injection; sanitize first)",
+                            );
+                            return None;
+                        }
+                        Some((TaintedType::trusted(BaseType::Str), effs))
+                    }
+                    EffOp::TuiPollKey => {
+                        if args.len() != 2 {
+                            self.emit("E_TYPE_MISMATCH", "tui-poll-key expects (cap, timeout_ms)");
+                            return None;
+                        }
+                        let CapType::TuiCap { allow_input, .. } = cap else {
+                            self.emit("E_CAP_MISSING", "tui-poll-key requires TuiCap");
+                            return None;
+                        };
+                        if !allow_input {
+                            self.emit(
+                                "E_CAP_SCOPE_VIOLATION",
+                                "TuiCap does not allow keyboard input (:allow-input false)",
+                            );
+                            return None;
+                        }
+                        let (ms_ty, me) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        effs.extend(me);
+                        if ms_ty.base != BaseType::Int {
+                            self.emit("E_TYPE_MISMATCH", "tui-poll-key timeout_ms must be Int");
+                            return None;
+                        }
+                        Some((TaintedType::untrusted(BaseType::Str), effs))
+                    }
+                    EffOp::GuiRenderFrame => {
+                        if args.len() != 2 {
+                            self.emit("E_TYPE_MISMATCH", "gui-render-frame expects (cap, scene_json)");
+                            return None;
+                        }
+                        self.require_trusted_pc(pc, "gui-render-frame");
+                        let CapType::GuiCap {
+                            width,
+                            height,
+                            max_fps,
+                            ..
+                        } = cap
+                        else {
+                            self.emit("E_CAP_MISSING", "gui-render-frame requires GuiCap");
+                            return None;
+                        };
+                        if width == 0 || height == 0 || max_fps == 0 {
+                            self.emit(
+                                "E_CAP_SCOPE_VIOLATION",
+                                "GuiCap width, height, and max-fps must be > 0",
+                            );
+                            return None;
+                        }
+                        let (scene_ty, se) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        effs.extend(se);
+                        if scene_ty.base != BaseType::Str {
+                            self.emit("E_TYPE_MISMATCH", "gui-render-frame scene_json must be Str");
+                            return None;
+                        }
+                        if scene_ty.taint != Taint::Trusted {
+                            self.emit(
+                                "E_TAINT_SINK_VIOLATION",
+                                "Untrusted GUI scene blocked at 'gui-render-frame' sink (sanitize user/LLM text first)",
+                            );
+                            return None;
+                        }
+                        Some((TaintedType::trusted(BaseType::Str), effs))
+                    }
+                    EffOp::Infer | EffOp::RequestCapGrant | EffOp::HttpServe | EffOp::GuiRun => {
                         self.emit("E_TYPE_MISMATCH", "Invalid special perform syntax");
                         None
                     }
@@ -1616,6 +1707,89 @@ impl<'a> Checker<'a> {
                 }
                 Some((TaintedType::trusted(BaseType::Unit), effs))
             }
+            Expr::PerformGuiRun {
+                cap_var,
+                handler_fn,
+                handler_caps,
+            } => {
+                self.require_eff(Eff::Gui, allowed_effs);
+                self.require_trusted_pc(pc, "gui-run");
+                let cap = self.lookup_cap(&Expr::Var(cap_var.clone()), env)?;
+                let CapType::GuiCap {
+                    width,
+                    height,
+                    max_fps,
+                    ..
+                } = cap
+                else {
+                    self.emit("E_CAP_MISSING", "gui-run requires GuiCap");
+                    return None;
+                };
+                if width == 0 || height == 0 || max_fps == 0 {
+                    self.emit(
+                        "E_CAP_SCOPE_VIOLATION",
+                        "GuiCap width, height, and max-fps must be > 0",
+                    );
+                    return None;
+                }
+                let Some(sig) = self.fn_sigs.get(handler_fn).cloned() else {
+                    self.emit(
+                        "E_UNBOUND_VAR",
+                        format!("GUI handler function '{handler_fn}' is not defined"),
+                    );
+                    return None;
+                };
+                if sig.params.len() != 1
+                    || sig.params[0].base != BaseType::Named("GuiEvent".into())
+                    || sig.params[0].taint != Taint::Untrusted
+                {
+                    self.emit(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "GUI handler '{handler_fn}' must take exactly (ev GuiEvent@Untrusted)"
+                        ),
+                    );
+                    return None;
+                }
+                if sig.ret.base != BaseType::Str || sig.ret.taint != Taint::Trusted {
+                    self.emit(
+                        "E_TAINT_RETURN_MISMATCH",
+                        format!("GUI handler '{handler_fn}' must return Str@Trusted (GPU scene JSON)"),
+                    );
+                    return None;
+                }
+                if handler_caps.len() != sig.caps.len() {
+                    self.emit(
+                        "E_CAP_MISSING",
+                        format!(
+                            "gui-run handler '{handler_fn}' requires {} capabilities, got {}",
+                            sig.caps.len(),
+                            handler_caps.len()
+                        ),
+                    );
+                    return None;
+                }
+                for (cap_expr, required) in handler_caps.iter().zip(sig.caps.iter()) {
+                    let provided = self.lookup_cap(cap_expr, env)?;
+                    if !required.attenuates(&provided) {
+                        self.emit(
+                            "E_CAP_SCOPE_VIOLATION",
+                            format!(
+                                "Capability {:?} passed to GUI handler '{handler_fn}' does not satisfy {:?}",
+                                provided, required
+                            ),
+                        );
+                        return None;
+                    }
+                }
+                let mut effs = BTreeSet::new();
+                effs.insert(Eff::Gui);
+                for e in sig.effs {
+                    self.require_eff(e, allowed_effs);
+                    effs.insert(e);
+                }
+                Some((TaintedType::trusted(BaseType::Str), effs))
+            }
             Expr::Handle {
                 body,
                 ret_var,
@@ -1687,13 +1861,17 @@ impl<'a> Checker<'a> {
                             TaintedType::trusted(BaseType::Unit),
                             TaintedType::untrusted(BaseType::List(Box::new(BaseType::Str))),
                         ),
-                        EffOp::CliArg | EffOp::CliEnv | EffOp::CliReadLine => (
+                        EffOp::CliArg | EffOp::CliEnv | EffOp::CliReadLine | EffOp::TuiPollKey => (
                             TaintedType::trusted(BaseType::Str),
                             TaintedType::untrusted(BaseType::Str),
                         ),
                         EffOp::CliPrint | EffOp::CliEprint | EffOp::HttpServe => (
                             TaintedType::trusted(BaseType::Str),
                             TaintedType::trusted(BaseType::Unit),
+                        ),
+                        EffOp::TuiRender | EffOp::GuiRenderFrame | EffOp::GuiRun => (
+                            TaintedType::trusted(BaseType::Str),
+                            TaintedType::trusted(BaseType::Str),
                         ),
                         EffOp::ProcExec | EffOp::SqlQuery => (
                             TaintedType::trusted(BaseType::Str),
@@ -1824,7 +2002,7 @@ impl<'a> Checker<'a> {
                 }
                 BaseType::Int
             }
-            StdOp::StrContains | StdOp::StrStartsWith | StdOp::StrEndsWith => {
+            StdOp::StrContains | StdOp::StrStartsWith | StdOp::StrEndsWith | StdOp::RegexMatch | StdOp::MapHas => {
                 if !check_arity(self, 2, "str predicate") {
                     return None;
                 }
@@ -1834,7 +2012,18 @@ impl<'a> Checker<'a> {
                 }
                 BaseType::Bool
             }
-            StdOp::StrTrim | StdOp::StrLower | StdOp::StrUpper | StdOp::JsonEscape | StdOp::Blake3 => {
+            StdOp::StrTrim
+            | StdOp::StrLower
+            | StdOp::StrUpper
+            | StdOp::JsonEscape
+            | StdOp::Blake3
+            | StdOp::Base64Encode
+            | StdOp::Base64Decode
+            | StdOp::HexEncode
+            | StdOp::UrlEncode
+            | StdOp::PathBasename
+            | StdOp::PathDirname
+            | StdOp::PathExt => {
                 if !check_arity(self, 1, "str transform") {
                     return None;
                 }
@@ -1854,15 +2043,15 @@ impl<'a> Checker<'a> {
                 }
                 BaseType::List(Box::new(BaseType::Str))
             }
-            StdOp::StrReplace => {
-                if !check_arity(self, 3, "str-replace") {
+            StdOp::StrReplace | StdOp::RegexReplace | StdOp::MapSet => {
+                if !check_arity(self, 3, "str 3-arg op") {
                     return None;
                 }
                 if arg_tys[0].base != BaseType::Str
                     || arg_tys[1].base != BaseType::Str
                     || arg_tys[2].base != BaseType::Str
                 {
-                    self.emit("E_TYPE_MISMATCH", "std 'str-replace' expects (Str, Str, Str)");
+                    self.emit("E_TYPE_MISMATCH", "std 3-arg string op expects (Str, Str, Str)");
                     return None;
                 }
                 BaseType::Str
@@ -1880,12 +2069,12 @@ impl<'a> Checker<'a> {
                 }
                 BaseType::Str
             }
-            StdOp::IntToStr => {
-                if !check_arity(self, 1, "int-to-str") {
+            StdOp::IntToStr | StdOp::TimeIso => {
+                if !check_arity(self, 1, "int-to-str/time-iso") {
                     return None;
                 }
                 if arg_tys[0].base != BaseType::Int {
-                    self.emit("E_TYPE_MISMATCH", "std 'int-to-str' expects Int");
+                    self.emit("E_TYPE_MISMATCH", "std int formatter expects Int");
                     return None;
                 }
                 BaseType::Str
@@ -1900,6 +2089,39 @@ impl<'a> Checker<'a> {
                 }
                 BaseType::Int
             }
+            StdOp::MathAbs => {
+                if !check_arity(self, 1, "math-abs") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Int {
+                    self.emit("E_TYPE_MISMATCH", "std 'math-abs' expects Int");
+                    return None;
+                }
+                BaseType::Int
+            }
+            StdOp::MathMin | StdOp::MathMax | StdOp::MathPow => {
+                if !check_arity(self, 2, "math binary") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Int || arg_tys[1].base != BaseType::Int {
+                    self.emit("E_TYPE_MISMATCH", "std math op expects (Int, Int)");
+                    return None;
+                }
+                BaseType::Int
+            }
+            StdOp::MathClamp => {
+                if !check_arity(self, 3, "math-clamp") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Int
+                    || arg_tys[1].base != BaseType::Int
+                    || arg_tys[2].base != BaseType::Int
+                {
+                    self.emit("E_TYPE_MISMATCH", "std 'math-clamp' expects (Int, Int, Int)");
+                    return None;
+                }
+                BaseType::Int
+            }
             StdOp::ListLen => {
                 if !check_arity(self, 1, "list-len") {
                     return None;
@@ -1909,6 +2131,26 @@ impl<'a> Checker<'a> {
                     return None;
                 }
                 BaseType::Int
+            }
+            StdOp::ListReverse => {
+                if !check_arity(self, 1, "list-reverse") {
+                    return None;
+                }
+                if !matches!(arg_tys[0].base, BaseType::List(_)) {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-reverse' expects List<T>");
+                    return None;
+                }
+                arg_tys[0].base.clone()
+            }
+            StdOp::ListConcat => {
+                if !check_arity(self, 2, "list-concat") {
+                    return None;
+                }
+                if !matches!(arg_tys[0].base, BaseType::List(_)) || arg_tys[0].base != arg_tys[1].base {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-concat' expects (List<T>, List<T>)");
+                    return None;
+                }
+                arg_tys[0].base.clone()
             }
             StdOp::ListGet => {
                 if !check_arity(self, 3, "list-get") {
@@ -1968,15 +2210,29 @@ impl<'a> Checker<'a> {
                 }
                 BaseType::Bool
             }
-            StdOp::JsonGet => {
-                if !check_arity(self, 2, "json-get") {
+            StdOp::JsonGet
+            | StdOp::RegexFind
+            | StdOp::PathJoin
+            | StdOp::MapGet
+            | StdOp::JsonArrayPush => {
+                if !check_arity(self, 2, "str 2-arg op") {
                     return None;
                 }
                 if arg_tys[0].base != BaseType::Str || arg_tys[1].base != BaseType::Str {
-                    self.emit("E_TYPE_MISMATCH", "std 'json-get' expects (json_Str, key_Str)");
+                    self.emit("E_TYPE_MISMATCH", "std 2-arg string op expects (Str, Str)");
                     return None;
                 }
                 BaseType::Str
+            }
+            StdOp::MapKeys => {
+                if !check_arity(self, 1, "map-keys") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str {
+                    self.emit("E_TYPE_MISMATCH", "std 'map-keys' expects Str");
+                    return None;
+                }
+                BaseType::List(Box::new(BaseType::Str))
             }
             StdOp::JsonObj => {
                 if !arg_tys.len().is_multiple_of(2) {

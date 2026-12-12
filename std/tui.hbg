@@ -1,0 +1,61 @@
+; Habogay Standard Library: std/tui.hbg
+; Declarative widget builders for the ratatui-backed Habogay TUI engine.
+
+(module std_tui
+  (fn tui_text
+    (params (title Str@Trusted) (content Str@Trusted) (color Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj "type" "text" "title" title "content" content "color" color))
+
+  (fn tui_gauge
+    (params (title Str@Trusted) (percent Int@Trusted) (label Str@Trusted) (color Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj
+      "type" "gauge"
+      "title" title
+      "percent" (std math-clamp percent 0 100)
+      "label" label
+      "color" color))
+
+  (fn tui_list
+    (params (title Str@Trusted) (items_csv Str@Trusted) (selected Int@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj
+      "type" "list"
+      "title" title
+      "items_csv" items_csv
+      "selected" selected))
+
+  (fn tui_table
+    (params (title Str@Trusted) (headers_csv Str@Trusted) (rows_tsv Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (std json-obj
+      "type" "table"
+      "title" title
+      "headers_csv" headers_csv
+      "rows_tsv" rows_tsv))
+
+  (fn tui_screen
+    (params (title Str@Trusted) (width Int@Trusted) (height Int@Trusted) (widgets_json_array Str@Trusted) (footer Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (binop concat
+      "{\"title\":"
+      (binop concat (std json-escape title)
+        (binop concat ",\"width\":"
+          (binop concat (std int-to-str width)
+            (binop concat ",\"height\":"
+              (binop concat (std int-to-str height)
+                (binop concat ",\"footer\":"
+                  (binop concat (std json-escape footer)
+                    (binop concat ",\"widgets\":"
+                      (binop concat widgets_json_array "}"))))))))))))

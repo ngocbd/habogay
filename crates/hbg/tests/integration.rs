@@ -942,3 +942,212 @@ fn test_stdlib_deep_recursion_and_linux_cap_boundaries() {
     assert!(repl_stdout.contains("Str(\"HABOGAY\")"));
 }
 
+#[test]
+fn test_example_10_stdlib_showcase_and_embedded_std_imports() {
+    let path = example_path("10_stdlib_showcase.hbg");
+    let check_out = Command::new(hbg_bin())
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .expect("hbg check example 10");
+    assert!(
+        check_out.status.success(),
+        "10_stdlib_showcase.hbg must pass check: {}",
+        String::from_utf8_lossy(&check_out.stdout)
+    );
+
+    let run_out = Command::new(hbg_bin())
+        .args(["run", path.to_str().unwrap()])
+        .output()
+        .expect("hbg run example 10");
+    assert!(
+        run_out.status.success(),
+        "10_stdlib_showcase.hbg must succeed: {}",
+        String::from_utf8_lossy(&run_out.stdout)
+    );
+    let out_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    let val_str = out_json["value"]["kind"]["Str"].as_str().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(val_str).unwrap();
+    assert_eq!(parsed["clamped"], 100);
+    assert_eq!(parsed["even"], true);
+    assert_eq!(parsed["decoded"], "habogay-v3");
+    assert_eq!(parsed["iso"], "2025-12-11T04:00:00Z");
+    assert_eq!(parsed["regex_ok"], true);
+    assert_eq!(parsed["redacted"], "order-XXXX");
+    assert_eq!(parsed["map_file"], "audit.jsonl");
+    assert_eq!(parsed["padded"], "OK  ");
+}
+
+#[test]
+fn test_example_11_tui_dashboard_interactive_loop_and_taint_safety() {
+    let path = example_path("11_tui_dashboard.hbg");
+    let check_out = Command::new(hbg_bin())
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .expect("hbg check example 11");
+    assert!(
+        check_out.status.success(),
+        "11_tui_dashboard.hbg must pass check: {}",
+        String::from_utf8_lossy(&check_out.stdout)
+    );
+
+    // Run 3 frames via scripted keys: down -> down -> q
+    let run_out = Command::new(hbg_bin())
+        .env("HBG_TUI_KEYS", "down,down,q")
+        .args(["run", "--headless", path.to_str().unwrap()])
+        .output()
+        .expect("hbg run example 11");
+    assert!(
+        run_out.status.success(),
+        "11_tui_dashboard.hbg must run cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let out_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(out_json["status"], "completed");
+    let frame = out_json["value"]["kind"]["Str"].as_str().unwrap();
+    assert!(frame.contains("Frame #3"), "Expected 3rd frame after 2 down keys, got:\n{frame}");
+    assert!(frame.contains(">> sqlite-wal-store"), "Expected selected service highlight:\n{frame}");
+    assert!(frame.contains("65% GPU+CPU Pipeline"), "Expected updated gauge:\n{frame}");
+    assert!(frame.contains("VERIFIED"), "Expected table contents:\n{frame}");
+
+    // Untrusted text injected into tui-render (ANSI escape injection) MUST fail statically!
+    let bad_tui_taint = r#"
+(module bad_tui
+  (fn main
+    (params)
+    (caps
+      (net (NetCap :host "evil.example" :methods ("GET")))
+      (tui (TuiCap :max-fps 60 :allow-input false :title "Bad")))
+    (eff Net Tui)
+    (ret Str@Trusted)
+    (let ((raw (perform Net net-get net "https://evil.example/ansi")))
+      (perform Tui tui-render tui raw))))
+"#;
+    let m1 = parse_module(bad_tui_taint).unwrap();
+    let r1 = check_module(&m1);
+    assert!(!r1.ok);
+    assert!(r1.diagnostics.iter().any(|d| d.code == "E_TAINT_SINK_VIOLATION"));
+
+    // Polling keyboard without :allow-input true MUST fail statically!
+    let bad_tui_input = r#"
+(module bad_tui_input
+  (fn main
+    (params)
+    (caps (tui (TuiCap :max-fps 60 :allow-input false :title "ReadOnly")))
+    (eff Tui)
+    (ret Str@Untrusted)
+    (perform Tui tui-poll-key tui 10)))
+"#;
+    let m2 = parse_module(bad_tui_input).unwrap();
+    let r2 = check_module(&m2);
+    assert!(!r2.ok);
+    assert!(r2.diagnostics.iter().any(|d| d.code == "E_CAP_SCOPE_VIOLATION"));
+}
+
+#[test]
+fn test_example_12_direct_gpu_gui_app_and_security_boundaries() {
+    let path = example_path("12_gpu_gui_app.hbg");
+    let check_out = Command::new(hbg_bin())
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .expect("hbg check example 12");
+    assert!(
+        check_out.status.success(),
+        "12_gpu_gui_app.hbg must pass check: {}",
+        String::from_utf8_lossy(&check_out.stdout)
+    );
+
+    // Run headless GPU pipeline with scripted click event
+    let run_out = Command::new(hbg_bin())
+        .env("HBG_GUI_EVENTS", "click:btn_boost")
+        .args(["run", "--headless", path.to_str().unwrap()])
+        .output()
+        .expect("hbg run example 12");
+    assert!(
+        run_out.status.success(),
+        "12_gpu_gui_app.hbg must render cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let out_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    let summary_str = out_json["value"]["kind"]["Str"].as_str().unwrap();
+    let summary: serde_json::Value = serde_json::from_str(summary_str).unwrap();
+    assert_eq!(summary["frames_rendered"], 2);
+    assert_eq!(summary["last_frame"]["width"], 800);
+    assert_eq!(summary["last_frame"]["height"], 500);
+    assert_eq!(summary["last_frame"]["hit_regions"], 2);
+    assert!(summary["last_frame"]["quads"].as_u64().unwrap() > 50);
+    assert_eq!(
+        summary["last_frame"]["framebuffer_blake3"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+
+    // Untrusted GuiEvent returned directly without sanitization MUST fail statically!
+    let bad_gui_taint = r#"
+(module bad_gui_taint
+  (fn bad_handler
+    (params (ev GuiEvent@Untrusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (get ev target))
+  (fn main
+    (params)
+    (caps (gui (GuiCap :title "Bad" :width 320 :height 240 :max-fps 60 :allow-input true)))
+    (eff Gui)
+    (ret Str@Trusted)
+    (perform Gui gui-run gui bad_handler)))
+"#;
+    let m1 = parse_module(bad_gui_taint).unwrap();
+    let r1 = check_module(&m1);
+    assert!(!r1.ok);
+    assert!(r1
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "E_TAINT_RETURN_MISMATCH"));
+
+    // Widening GuiCap resolution via attenuate MUST fail statically!
+    let bad_gui_attenuate = r##"
+(module bad_gui_widen
+  (fn main
+    (params)
+    (caps (gui (GuiCap :title "Small" :width 640 :height 400 :max-fps 60 :allow-input false)))
+    (eff Gui)
+    (ret Str@Trusted)
+    (let ((big (attenuate gui (GuiCap :title "4K" :width 3840 :height 2160 :max-fps 240 :allow-input true))))
+      (perform Gui gui-render-frame big "{\"clear\":\"#000000\",\"nodes\":[]}"))))
+"##;
+    let m2 = parse_module(bad_gui_attenuate).unwrap();
+    let r2 = check_module(&m2);
+    assert!(!r2.ok);
+    assert!(r2
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "E_CAP_ATTENUATION_VIOLATION"));
+
+    // Verify `hbg init --template tui` and `hbg init --template gui` produce verifiable projects
+    for (tmpl, fname) in [("tui", "tui_app.hbg"), ("gui", "gui_app.hbg")] {
+        let dir = PathBuf::from(format!("/tmp/hbg_init_{tmpl}_test"));
+        let _ = fs::remove_dir_all(&dir);
+        let init = Command::new(hbg_bin())
+            .args(["init", dir.to_str().unwrap(), "--template", tmpl])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let check = Command::new(hbg_bin())
+            .args(["check", dir.join(fname).to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "Scaffolded {tmpl} project must pass check: {}",
+            String::from_utf8_lossy(&check.stdout)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+

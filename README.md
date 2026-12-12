@@ -6,13 +6,13 @@
 [![Rust](https://img.shields.io/badge/Rust-zero%20unsafe-orange.svg)](./crates/hbg/src/lib.rs)
 [![BunJS SDK](https://img.shields.io/badge/BunJS-%40habogay%2Fbun-f9f1e1.svg)](./packages/habogay-bun/README.md)
 
-**Habogay (`hbg`)** is a complete, AI-native, content-addressed programming language, formally verified core calculus ($\lambda_{\text{HBG}}$), and zero-`unsafe` Rust compiler & runtime capable of building **standalone Linux CLI tools**, **HTTP + SQLite REST backends**, and **governed enterprise AI workflows** (both standalone and embedded in **TypeScript / BunJS**).
+**Habogay (`hbg`)** is a complete, AI-native, content-addressed programming language, formally verified core calculus ($\lambda_{\text{HBG}}$), and zero-`unsafe` Rust compiler & runtime capable of building **standalone Linux CLI tools**, **HTTP + SQLite REST backends**, **interactive TUI apps (`ratatui`)**, **direct-GPU GUI desktop apps (`wgpu` + `winit` WGSL SDF)**, and **governed enterprise AI workflows** (standalone or embedded in **TypeScript / BunJS**).
 
 It unifies four primitives into a single static type-and-effect system:
 
-1. **Algebraic Effects** (`Net`, `Fs`, `Clock`, `HumanApproval`, `Infer`, `Mcp`, `BreakGlass`, plus Linux OS effects `Cli`, `Proc`, `Sql`, `Http`) with one-shot delimited continuations.
-2. **Fine-Grained Object Capabilities (OCap):** statically scoped, attenuable capability tokens (`NetCap`, `FsCap`, `LlmCap`, `McpCap` with organizational clearance partial order `public ⊑ internal ⊑ dept ⊑ executive`, `BreakGlassCap`, `CliCap`, `ProcCap`, `SqlCap`, `HttpServerCap`, and Just-in-Time owner grants via `request-cap-grant`).
-3. **Static Information-Flow Taint Tracking:** two-point integrity lattice (`Trusted ⊑ Untrusted`), explicit + implicit-flow (`pc`) protection across sensitive sinks (`fs-write`, `net-post`, `sql-exec`, `proc-exec`, `break-glass`), mandatory `Untrusted` tainting on `Net`, `Infer<T>`, `Mcp`, `Cli`, and `HttpRequest`, and audited `Sanitizer` declassification boundaries.
+1. **Algebraic Effects** (`Net`, `Fs`, `Clock`, `HumanApproval`, `Infer`, `Mcp`, `BreakGlass`, plus Linux OS & UI effects `Cli`, `Proc`, `Sql`, `Http`, `Tui`, `Gui`) with tail-call-optimized one-shot delimited continuations.
+2. **Fine-Grained Object Capabilities (OCap):** statically scoped, attenuable capability tokens (`NetCap`, `FsCap`, `LlmCap`, `McpCap` with organizational clearance partial order `public ⊑ internal ⊑ dept ⊑ executive`, `BreakGlassCap`, `CliCap`, `ProcCap`, `SqlCap`, `HttpServerCap`, `TuiCap`, `GuiCap`, and Just-in-Time owner grants via `request-cap-grant`).
+3. **Static Information-Flow Taint Tracking:** two-point integrity lattice (`Trusted ⊑ Untrusted`), explicit + implicit-flow (`pc`) protection across sensitive sinks (`fs-write`, `net-post`, `sql-exec`, `proc-exec`, `break-glass`, `tui-render`, `gui-render-frame`), mandatory `Untrusted` tainting on `Net`, `Infer<T>`, `Mcp`, `Cli`, `HttpRequest`, `TuiPollKey`, and `GuiEvent`, and audited `Sanitizer` declassification boundaries.
 4. **Content-Addressed IR (CA-IR):** canonical De Bruijn normalization with domain-separated **BLAKE3-256** hashes covering AST + effect rows + OCap constraints + taint signatures, enabling alpha-invariant identity, tamper-evident **Durable Execution** (`checkpoint` / `resume`), and BLAKE3-sealed standalone Linux executables (`hbg build`).
 
 ---
@@ -33,11 +33,11 @@ It unifies four primitives into a single static type-and-effect system:
 | Dimension | Result | Artifact / Reproducibility |
 | :--- | :--- | :--- |
 | **Lean 4 Formal Proofs** | **1,484 LOC**, **0 `sorry`**, **0 `admit`**, **0 custom `axiom`** | [`paper/proofs/Hbg/`](./paper/proofs/Hbg/) (`lake build`) |
-| **Security Attack Suite** | **20 / 20 (100.0%)** blocked (taint, implicit flow, OCap, MCP clearance, IAM injection, checkpoint tamper/replay, break-glass budget) + compile-time SQLi & CMDi blocking | [`benchmarks/results.json`](./benchmarks/results.json) & [`examples/09_sqli_and_cmdi_fail.hbg`](./examples/09_sqli_and_cmdi_fail.hbg) |
+| **Security Attack Suite** | **20 / 20 (100.0%)** blocked (taint, implicit flow, OCap, MCP clearance, IAM injection, checkpoint tamper/replay, break-glass budget) + compile-time SQLi, CMDi, TUI ANSI injection & GUI spoof blocking | [`benchmarks/results.json`](./benchmarks/results.json) & [`examples/09_sqli_and_cmdi_fail.hbg`](./examples/09_sqli_and_cmdi_fail.hbg) |
 | **Static Check Latency** | **3.13 ms** median (`4.96 ms` p95) via `target/release/hbg` from BunJS | `bun run benchmarks/run_benchmarks.ts` |
 | **Durable SQLite Cycle** | **10.98 ms** median full suspend → `bun:sqlite` → BLAKE3-verified resume (`11.7 KB` checkpoint) | [`packages/habogay-bun/`](./packages/habogay-bun/) |
 | **Token Efficiency** | **48.3% fewer tokens** (`322` vs `623`) & **62.7% fewer LOC** (`25` vs `67`) vs equivalent Python+LangGraph | [`benchmarks/run_benchmarks.ts`](./benchmarks/run_benchmarks.ts) |
-| **Rust Runtime & Compiler** | `#![forbid(unsafe_code)]`, `cargo clippy -- -D warnings` clean, **13 / 13** integration tests pass (including real HTTP+SQLite backend, Linux CLI, standalone ELF build & tamper test) | [`crates/hbg/`](./crates/hbg/) |
+| **Rust Runtime & Compiler** | `#![forbid(unsafe_code)]`, `cargo clippy -- -D warnings` clean, **16 / 16** integration tests pass (HTTP+SQLite backend, Linux CLI, standalone ELF build, `std/*`, `ratatui` TUI, `wgpu` direct-GPU GUI) | [`crates/hbg/`](./crates/hbg/) |
 | **BunJS SDK Quality** | **8 / 8** tests (**54 assertions**) pass (`WorkflowBuilder`, `injectCapabilities`, `InMemoryCheckpointStore`, `SqliteCheckpointStore`) | [`packages/habogay-bun/test/habogay.test.ts`](./packages/habogay-bun/test/habogay.test.ts) |
 
 ---
@@ -46,54 +46,47 @@ It unifies four primitives into a single static type-and-effect system:
 
 ```text
 habogay/
-├── docs/                           # Docs-First Specifications (BNF, .hbgb, OCap/Taint, Enterprise, Linux Runtime)
+├── std/                            # Embedded Standard Library Modules (`(import "std/...")`)
+│   ├── math.hbg / strings.hbg / json.hbg / http.hbg
+│   ├── tui.hbg                     # Declarative TUI widget builders (ratatui)
+│   └── gui.hbg                     # Declarative GPU GUI scene builders (wgpu/WGSL SDF)
+├── docs/                           # Docs-First Specifications (BNF, .hbgb, OCap/Taint, Enterprise, Linux, TUI/GPU)
 │   ├── 00_manifesto.md
 │   ├── 01_ca_ir_spec.md
 │   ├── 02_ocap_taint_spec.md
 │   ├── 03_effects_durable.md
 │   ├── 04_neuro_symbolic.md
 │   ├── 05_enterprise_governance.md # McpCap (Atlas), BreakGlassCap, JIT CapGrant & BunJS Host Bridge
-│   └── 06_linux_runtime_and_stdlib.md # Linux CLI, HTTP+SQLite Backend, Stdlib, Imports & Standalone ELF Build
-├── examples/                       # Canonical Agents, Enterprise Workflows, Linux CLI & HTTP+SQLite Backend
+│   ├── 06_linux_runtime_and_stdlib.md # Linux CLI, HTTP+SQLite Backend, Stdlib, Imports & Standalone ELF Build
+│   └── 07_stdlib_tui_gpu_gui.md    # 48 Native Std Ops, Embedded std/*, ratatui TUI & wgpu Direct-GPU GUI
+├── examples/                       # Agents, Enterprise Workflows, Linux CLI, Backend, TUI & Direct-GPU GUI
 │   ├── lib/format.hbg              # Reusable library module (multi-file imports)
-│   ├── 01_safe_agent.hbg
-│   ├── 02_prompt_injection_fail.hbg
-│   ├── 03_cap_escalation_fail.hbg
-│   ├── 04_durable_approval.hbg
-│   ├── 05_enterprise_atlas_workflow.hbg
-│   ├── 06_enterprise_break_glass.hbg
+│   ├── 01_safe_agent.hbg .. 06_enterprise_break_glass.hbg
 │   ├── 07_linux_cli_tool.hbg       # Real Linux CLI (CliCap + ProcCap + FsCap + imports -> standalone ELF)
 │   ├── 08_linux_http_backend.hbg   # Real Linux HTTP/1.1 + SQLite REST API (HttpServerCap + SqlCap)
-│   └── 09_sqli_and_cmdi_fail.hbg   # Compile-time SQL injection & Command injection rejection
+│   ├── 09_sqli_and_cmdi_fail.hbg   # Compile-time SQL injection & Command injection rejection
+│   ├── 10_stdlib_showcase.hbg      # Embedded std/* + regex, base64, ISO-8601 time, path, map
+│   ├── 11_tui_dashboard.hbg        # Interactive Linux TUI Ops Monitor (ratatui + crossterm)
+│   └── 12_gpu_gui_app.hbg          # Direct-GPU 144 FPS GUI Studio (wgpu + winit WGSL SDF)
 ├── paper/                          # Publication-Ready Paper + arXiv Tarball + Lean 4 Proofs
 │   ├── habogay.pdf                 # Compiled 9-page publication PDF
 │   ├── habogay-arxiv-submission.tar.gz
 │   ├── main.tex / calculus.tex / type_system.tex / references.bib / Makefile
 │   └── proofs/                     # Standalone Lean 4 (v4.36.0) mechanization — zero Mathlib, zero sorry
-│       ├── lakefile.lean
-│       ├── lean-toolchain
-│       ├── Hbg.lean
-│       └── Hbg/{Syntax,Semantics,TypeSystem,Theorems}.lean
-├── crates/hbg/                     # Zero-unsafe Rust Compiler, Stdlib & Linux Runtime (`hbg`)
-│   ├── Cargo.toml                  # blake3, clap, serde/serde_json, rusqlite (bundled), tiny_http, ureq
-│   ├── src/{lib,ast,bridge,bundle,loader,parser,hash,check,stdlib,eval,main}.rs
+├── crates/hbg/                     # Zero-unsafe Rust Compiler, Stdlib, TUI & Direct-GPU Runtime (`hbg`)
+│   ├── Cargo.toml                  # blake3, clap, serde, regex, base64, rusqlite, tiny_http, ureq, ratatui, crossterm, wgpu, winit
+│   ├── src/{lib,ast,bridge,bundle,loader,parser,hash,check,stdlib,tui,gpu_gui,eval,main}.rs
 │   └── tests/integration.rs
 ├── packages/habogay-bun/           # Production TypeScript / BunJS SDK (`@habogay/bun`)
-│   ├── package.json / README.md
-│   ├── src/{index,builder,iam,checkpoint_store}.ts
-│   └── test/habogay.test.ts
 ├── benchmarks/                     # Reproducible Security, Latency & Token Benchmarks
-│   ├── run_benchmarks.ts
-│   └── results.json
 ├── .github/workflows/ci.yml        # GitHub Actions CI (Rust clippy/test, Bun test, Benchmarks, Lean 4 audit)
-├── CITATION.cff / LICENSE / SECURITY.md / CONTRIBUTING.md
 ```
 
 ---
 
 ## Quickstart
 
-### 1. Build & Test the Rust Compiler & Linux Runtime (`hbg`)
+### 1. Build & Test the Rust Compiler, Stdlib, TUI & GPU Runtime (`hbg`)
 
 ```bash
 cargo clippy --all-targets -- -D warnings
@@ -101,11 +94,12 @@ cargo test --all-targets
 cargo build --release
 ```
 
-### 2. Build & Run Real Linux CLI Tools and HTTP + SQLite Backends in Habogay
+### 2. Build & Run Linux CLI, Backend, TUI, and Direct-GPU GUI Apps in Habogay
 
 ```bash
-# Scaffold a new Linux CLI or HTTP+SQLite backend project
-./target/release/hbg init ./my-api --template backend
+# Scaffold a new project (cli | backend | tui | gui | agent)
+./target/release/hbg init ./my-gui --template gui
+./target/release/hbg init ./my-tui --template tui
 
 # Run a real Linux CLI tool (uses imports, CliCap, ProcCap uname, FsCap)
 ./target/release/hbg run --live --quiet-outcome examples/07_linux_cli_tool.hbg -- prod_node_01
@@ -116,9 +110,14 @@ cargo build --release
 
 # Run a real Linux HTTP/1.1 + SQLite REST API backend (compile-time SQLi & route protection)
 ./target/release/hbg serve examples/08_linux_http_backend.hbg --bind 127.0.0.1:18080
-# curl http://127.0.0.1:18080/health
-# curl -X POST http://127.0.0.1:18080/api/tasks/create -d '{"title":"Deploy","owner":"alice"}'
-# curl http://127.0.0.1:18080/api/tasks
+
+# Run the interactive ratatui TUI Monitor (or deterministic headless snapshot)
+./target/release/hbg run --live --quiet-outcome examples/11_tui_dashboard.hbg
+HBG_TUI_KEYS="down,down,q" ./target/release/hbg run --headless examples/11_tui_dashboard.hbg
+
+# Run the Direct-GPU wgpu/winit GUI Studio (native X11/Wayland GPU window, or headless GPU frame)
+./target/release/hbg run --live examples/12_gpu_gui_app.hbg
+HBG_GUI_EVENTS="click:btn_boost" ./target/release/hbg run --headless examples/12_gpu_gui_app.hbg
 
 # Prove SQL injection & Command injection fail static verification before build/run
 ./target/release/hbg check examples/09_sqli_and_cmdi_fail.hbg

@@ -1,0 +1,57 @@
+; Interactive Linux TUI System Monitor written 100% in Habogay (powered by ratatui + crossterm).
+; Uses tail-recursive `fix` loop (O(1) stack in CEK machine), `std/tui.hbg` declarative widgets,
+; and mandatory sanitization of keyboard events before state updates.
+;
+; Run live in a Linux terminal:
+;   hbg run --live --quiet-outcome examples/11_tui_dashboard.hbg
+; Run deterministic headless snapshot with scripted keys:
+;   HBG_TUI_KEYS="down,down,q" hbg run --headless examples/11_tui_dashboard.hbg
+
+(module tui_dashboard
+  (import "std/tui.hbg")
+  (import "std/math.hbg")
+
+  (fn build_dashboard
+    (params (selected Int@Trusted) (ticks Int@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (let ((load_pct (call math_clamp (binop + 35 (binop * selected 15)) 0 100))
+          (g_label  (binop concat (std int-to-str load_pct) "% GPU+CPU Pipeline"))
+          (w_gauge  (call tui_gauge "Cluster Utilization" load_pct g_label "green"))
+          (w_list   (call tui_list "Active Services (up/down)"
+                      "api-gateway,atlas-mcp-bridge,sqlite-wal-store,gpu-render-node"
+                      selected))
+          (w_table  (call tui_table "Security Invariants"
+                      "Subsystem,Policy,Status"
+                      "OCap\tAttenuation Preorder\tVERIFIED\nTaint\tTrusted<=Untrusted\tENFORCED\nCA-IR\tBLAKE3 DeBruijn\tSEALED"))
+          (widgets  (std json-array-push
+                      (std json-array-push
+                        (std json-array-push "[]" w_gauge)
+                        w_list)
+                      w_table))
+          (header   (binop concat "Habogay Linux Operations Monitor | Frame #" (std int-to-str ticks))))
+      (call tui_screen header 84 24 widgets "up/down: select service | q: quit")))
+
+  (fn main
+    (params)
+    (caps
+      (tui (TuiCap :max-fps 60 :allow-input true :title "Habogay Ops Monitor")))
+    (eff Tui)
+    (ret Str@Trusted)
+    (let ((run_loop
+            (fix loop ((sel Int@Trusted) (frame Int@Trusted)) Str@Trusted
+              (let ((scene  (call build_dashboard sel frame))
+                    (snap   (perform Tui tui-render tui scene))
+                    (raw_k  (perform Tui tui-poll-key tui 50))
+                    (key    (sanitize :policy "alnum-ident" raw_k)))
+                (if (binop or (binop == key "q") (binop == key "esc"))
+                  snap
+                  (let ((next_sel
+                          (if (binop == key "down")
+                            (call math_clamp (binop + sel 1) 0 3)
+                            (if (binop == key "up")
+                              (call math_clamp (binop - sel 1) 0 3)
+                              sel))))
+                    (call loop next_sel (binop + frame 1))))))))
+      (call run_loop 0 1))))

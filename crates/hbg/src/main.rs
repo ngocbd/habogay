@@ -32,6 +32,8 @@ struct Cli {
 enum InitTemplate {
     Cli,
     Backend,
+    Tui,
+    Gui,
     Agent,
 }
 
@@ -60,6 +62,9 @@ enum Commands {
         /// Enable live OS networking (real HTTP via ureq) and real wall-clock timestamps
         #[arg(long, default_value_t = false)]
         live: bool,
+        /// Force headless offscreen rendering for TUI and GPU GUI
+        #[arg(long, default_value_t = false)]
+        headless: bool,
         /// Suppress trailing JSON outcome summary (useful for clean Linux CLI stdout)
         #[arg(long, default_value_t = false)]
         quiet_outcome: bool,
@@ -102,7 +107,7 @@ enum Commands {
     },
     /// Launch an interactive Habogay expression REPL
     Repl,
-    /// Scaffold a new Habogay project (cli, backend, or agent)
+    /// Scaffold a new Habogay project (cli, backend, tui, gui, or agent)
     Init {
         /// Target directory to initialize
         dir: PathBuf,
@@ -222,6 +227,8 @@ fn run_init(dir: &PathBuf, template: &InitTemplate) -> ExitCode {
         InitTemplate::Backend => (
             "server.hbg",
             r#"(module my_backend
+  (import "std/http.hbg")
+
   (fn handle_req
     (params (req HttpRequest@Untrusted))
     (caps
@@ -231,16 +238,10 @@ fn run_init(dir: &PathBuf, template: &InitTemplate) -> ExitCode {
     (let ((raw_path (get req path))
           (path (sanitize :policy "http-route" raw_path)))
       (if (binop == path "/health")
-        (record HttpResponse
-          (status 200)
-          (content_type "application/json")
-          (body (std json-obj "status" "ok" "engine" "habogay")))
+        (call http_ok (std json-obj "status" "ok" "engine" "habogay"))
         (let ((raw_rows (perform Sql sql-query db "SELECT id, body FROM notes ORDER BY id DESC" (list Str)))
               (safe_rows (sanitize :policy "safe-json" raw_rows)))
-          (record HttpResponse
-            (status 200)
-            (content_type "application/json")
-            (body safe_rows))))))
+          (call http_ok safe_rows)))))
 
   (fn main
     (params)
@@ -253,6 +254,54 @@ fn run_init(dir: &PathBuf, template: &InitTemplate) -> ExitCode {
       (perform Sql sql-exec db "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)" (list Str))
       (perform Http http-serve http handle_req db))))
 "#,
+        ),
+        InitTemplate::Tui => (
+            "tui_app.hbg",
+            r#"(module my_tui
+  (import "std/tui.hbg")
+
+  (fn main
+    (params)
+    (caps
+      (tui (TuiCap :max-fps 60 :allow-input true :title "Habogay TUI")))
+    (eff Tui)
+    (ret Str@Trusted)
+    (let ((w1 (call tui_gauge "CPU Load" 42 "42% nominal" "green"))
+          (w2 (call tui_list "Services" "api-gateway,atlas-mcp,sqlite-wal" 0))
+          (arr (std json-array-push (std json-array-push "[]" w1) w2))
+          (scene (call tui_screen "Habogay System Monitor" 80 20 arr "q: quit")))
+      (perform Tui tui-render tui scene))))
+"#,
+        ),
+        InitTemplate::Gui => (
+            "gui_app.hbg",
+            r##"(module my_gpu_gui
+  (import "std/gui.hbg")
+
+  (fn render_ui
+    (params (ev GuiEvent@Untrusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (let ((kind (sanitize :policy "alnum-ident" (get ev kind)))
+          (p1 (call gui_panel "card" 40 40 560 320 "#1e293b" "#38bdf8" "HABOGAY GPU STUDIO"))
+          (lbl (call gui_label "status" 64 110 (binop concat "EVENT: " kind) "#e2e8f0" 2))
+          (bar (call gui_progress "load" 64 170 480 24 78 "#22c55e" "#334155"))
+          (btn (call gui_button "btn_go" 64 230 220 48 "RUN WORKFLOW" "#2563eb" "#ffffff"))
+          (nodes (std json-array-push
+                   (std json-array-push
+                     (std json-array-push
+                       (std json-array-push "[]" p1) lbl) bar) btn)))
+      (call gui_scene "#0f172a" nodes)))
+
+  (fn main
+    (params)
+    (caps
+      (gui (GuiCap :title "Habogay GPU App" :width 640 :height 400 :max-fps 144 :allow-input true)))
+    (eff Gui)
+    (ret Str@Trusted)
+    (perform Gui gui-run gui render_ui)))
+"##,
         ),
         InitTemplate::Agent => (
             "agent.hbg",
@@ -310,6 +359,8 @@ fn main() -> ExitCode {
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok()),
                 quiet_cli: false,
+                headless: std::env::var("HBG_HEADLESS").is_ok(),
+                tui_keys: Vec::new(),
             };
             let mut bridge = LocalMockBridge;
             match run_module_with_config(&embedded_module, None, &mut bridge, config) {
@@ -387,6 +438,7 @@ fn main() -> ExitCode {
             checkpoint,
             host_bridge,
             live,
+            headless,
             quiet_outcome,
             app_args,
         } => {
@@ -411,6 +463,8 @@ fn main() -> ExitCode {
                 http_bind_override: None,
                 http_max_requests: None,
                 quiet_cli: false,
+                headless,
+                tui_keys: Vec::new(),
             };
 
             match run_module_with_config(&module, Some(&checkpoint), bridge, config) {
@@ -454,6 +508,8 @@ fn main() -> ExitCode {
                 http_bind_override: bind,
                 http_max_requests: max_requests,
                 quiet_cli: false,
+                headless: true,
+                tui_keys: Vec::new(),
             };
             match run_module_with_config(&module, None, bridge, config) {
                 Ok(_) => ExitCode::SUCCESS,
