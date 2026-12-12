@@ -1,34 +1,41 @@
-\section{Type, Capability, and Taint System}
+\section{Type, Capability, and Information-Flow System}
 \label{sec:typesystem}
 
-The static semantics of $\lhbg$ enforces type safety, effect discipline, object-capability attenuation, and information-flow integrity in a single inductive judgment:
+The static semantics of $\lhbg$ enforces type safety, effect discipline, object-capability attenuation, explicit taint propagation, and implicit-flow control-context tracking in a single inductive judgment:
 \[
   \hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}
 \]
-where $\Gamma$ maps De Bruijn variable indices to $T@\tau$, $C$ maps capability indices to concrete capabilities $c \in \mathsf{Cap}$, $pc \in \mathcal{L}$ is the program-counter taint label, $T@\tau$ is the result type and taint, and $E \subseteq \mathsf{Eff}$ is the effect row.
+where $\Gamma$ maps De Bruijn variable indices to $T@\tau$, $C$ maps capability indices to concrete scopes $c \in \mathsf{Cap}$, $pc \in \mathcal{L}$ is the program-counter taint label, $T@\tau$ is the result type and taint, and $E \subseteq \mathsf{Eff}$ is the effect row. Top-level functions are checked at $pc = \Trusted$.
 
 \subsection{Security Lattice and Capability Attenuation}
 
-The two-point taint lattice $(\mathcal{L}, \tle, \tjoin)$ satisfies $\Trusted \tle \Untrusted$ with $\Trusted \tjoin \Trusted = \Trusted$ and $\tau_1 \tjoin \tau_2 = \Untrusted$ otherwise.
+The two-point integrity lattice $(\mathcal{L}, \tle, \tjoin)$ satisfies $\Trusted \tle \Untrusted$ with $\Trusted \tjoin \Trusted = \Trusted$ and $\tau_1 \tjoin \tau_2 = \Untrusted$ otherwise.
 
 \begin{definition}[Capability Attenuation $\caple$]
-The partial order $\caple$ on $\mathsf{Cap}$ is the smallest relation satisfying:
+The preorder $\caple$ on $\mathsf{Cap}$ is the smallest relation satisfying:
+{\scriptsize
 \begin{align*}
-  \capty{NetCap}\langle h_c, M_c \rangle \caple \capty{NetCap}\langle h_p, M_p \rangle &\iff \kw{hostMatch}(h_c, h_p) \land \emptyset \neq M_c \subseteq M_p \\
-  \capty{FsCap}\langle d_c, m_c \rangle \caple \capty{FsCap}\langle d_p, m_p \rangle &\iff \kw{dirSubpath}(d_c, d_p) \land \kw{modeLe}(m_c, m_p) \\
-  \capty{LlmCap}\langle N_c \rangle \caple \capty{LlmCap}\langle N_p \rangle &\iff 0 < N_c \le N_p \\
-  \capty{ClockCap} \caple \capty{ClockCap} &\qquad
-  \capty{ApprovalCap}\langle ch_c \rangle \caple \capty{ApprovalCap}\langle ch_p \rangle \iff ch_c = ch_p.
-\end{align*}
+  \capty{NetCap}\langle h_c, M_c \rangle &\caple \capty{NetCap}\langle h_p, M_p \rangle \\
+    &\iff \kw{hostMatch}(h_c, h_p) \land \emptyset \neq M_c \subseteq M_p \\
+  \capty{FsCap}\langle d_c, m_c \rangle &\caple \capty{FsCap}\langle d_p, m_p \rangle \\
+    &\iff \kw{dirSubpath}(d_c, d_p) \land \kw{modeLe}(m_c, m_p) \\
+  \capty{LlmCap}\langle N_c \rangle &\caple \capty{LlmCap}\langle N_p \rangle \iff 0 < N_c \le N_p \\
+  \capty{McpCap}\langle s_c, \mathcal{T}_c, cl_c \rangle &\caple \capty{McpCap}\langle s_p, \mathcal{T}_p, cl_p \rangle \\
+    &\iff s_c = s_p \land \emptyset \neq \mathcal{T}_c \subseteq \mathcal{T}_p \land cl_c \sqsubseteq_{\mathrm{clr}} cl_p \\
+  \capty{BreakGlassCap}\langle sc_c, a_c, u_c \rangle &\caple \capty{BreakGlassCap}\langle sc_p, a_p, u_p \rangle \\
+    &\iff \kw{scopeMatch}(sc_c, sc_p) \land a_c = a_p \land 0 < u_c \le u_p \\
+  \capty{ClockCap} &\caple \capty{ClockCap} \\
+  \capty{ApprovalCap}\langle ch_c \rangle &\caple \capty{ApprovalCap}\langle ch_p \rangle \iff ch_c = ch_p.
+\end{align*}}
 \end{definition}
 
-Clearly $\caple$ is reflexive and transitive: repeated attenuation across nested scopes can never amplify authority beyond the root capability environment.
+In Lean~4 (\texttt{Hbg/Syntax.lean}), we mechanically prove that $\caple$ is both reflexive (\texttt{CapScope.attenuates\_refl}) and transitive (\texttt{CapScope.attenuates\_trans}), including transitivity of \texttt{hostMatch}, \texttt{dirSubpath}, \texttt{scopeMatch}, and \texttt{clearanceLe}.
 
 \subsection{Static Typing Rules}
 
-\begin{figure}[t]
+\begin{figure*}[t]
 \centering
-\small
+\footnotesize
 \begin{gather*}
 \irule{T-Val}{
   \vdash_{\mathrm{base}} v : T
@@ -41,21 +48,14 @@ Clearly $\caple$ is reflexive and transitive: repeated attenuation across nested
 }{
   \hastype{\Gamma}{C}{pc}{\kw{var}(i)}{T@\tau}{\emptyset}
 }
-\\[6pt]
+\qquad
 \irule{T-Let}{
-  \hastype{\Gamma}{C}{pc}{e_1}{T_1@\tau_1}{E_1} \qquad
+  \hastype{\Gamma}{C}{pc}{e_1}{T_1@\tau_1}{E_1} \quad
   \hastype{T_1@\tau_1 :: \Gamma}{C}{pc}{e_2}{T_2@\tau_2}{E_2}
 }{
   \hastype{\Gamma}{C}{pc}{\kw{let}\; e_1\; \kw{in}\; e_2}{T_2@\tau_2}{E_1 \cup E_2}
 }
-\\[6pt]
-\irule{T-BinOp}{
-  \hastype{\Gamma}{C}{pc}{e_1}{T_1@\tau_1}{E_1} \qquad
-  \hastype{\Gamma}{C}{pc}{e_2}{T_2@\tau_2}{E_2}
-}{
-  \hastype{\Gamma}{C}{pc}{e_1 \oplus e_2}{T_{\text{res}}@(\tau_1 \tjoin \tau_2)}{E_1 \cup E_2}
-}
-\\[6pt]
+\\[5pt]
 \irule{T-If}{
   \begin{array}{c}
   \hastype{\Gamma}{C}{pc}{e_c}{\ty{Bool}@\tau_c}{E_c} \qquad pc' = pc \tjoin \tau_c \\
@@ -65,92 +65,98 @@ Clearly $\caple$ is reflexive and transitive: repeated attenuation across nested
 }{
   \hastype{\Gamma}{C}{pc}{\kw{if}\; e_c\; e_1\; e_2}{T@(\tau_c \tjoin \tau_1 \tjoin \tau_2)}{E_c \cup E_1 \cup E_2}
 }
-\\[6pt]
+\qquad
 \irule{T-Attenuate}{
   C(c_i) = c_p \qquad c' \caple c_p \qquad \hastype{\Gamma}{c' :: C}{pc}{e}{T@\tau}{E}
 }{
   \hastype{\Gamma}{C}{pc}{\kw{attenuate}\; c_i\; c'\; \kw{in}\; e}{T@\tau}{E}
 }
-\\[6pt]
+\\[5pt]
 \irule{T-Sanitize}{
   \hastype{\Gamma}{C}{pc}{e}{T@\tau}{E} \qquad p \in \mathsf{AuditedPolicies}
 }{
   \hastype{\Gamma}{C}{pc}{\kw{sanitize}_p(e)}{T@\Trusted}{E}
 }
-\\[6pt]
-\irule{T-NetGet}{
-  \begin{array}{c}
-  C(c_i) = \capty{NetCap}\langle h, M \rangle \quad \texttt{"GET"} \in M \quad \kw{hostMatch}(\kw{host}(u), h) \\
-  \hastype{\Gamma}{C}{pc}{u}{\ty{Str}@\tau_u}{E_u}
-  \end{array}
-}{
-  \hastype{\Gamma}{C}{pc}{\kw{perform}\; \eff{Net}.\kw{net\text{-}get}(c_i, u)}{\ty{Str}@\Untrusted}{E_u \cup \{\eff{Net}\}}
-}
-\\[6pt]
+\\[5pt]
 \irule{T-FsWrite}{
   \begin{array}{c}
   C(c_i) = \capty{FsCap}\langle d, m \rangle \quad \texttt{"w"} \in m \quad \kw{dirSubpath}(p, d) \quad pc = \Trusted \\
-  \hastype{\Gamma}{C}{pc}{p}{\ty{Str}@\Trusted}{E_p} \quad
-  \hastype{\Gamma}{C}{pc}{s}{\ty{Str}@\Trusted}{E_s}
+  \hastype{\Gamma}{C}{\Trusted}{p}{\ty{Str}@\Trusted}{E_p} \quad
+  \hastype{\Gamma}{C}{\Trusted}{s}{\ty{Str}@\Trusted}{E_s}
   \end{array}
 }{
-  \hastype{\Gamma}{C}{pc}{\kw{perform}\; \eff{Fs}.\kw{fs\text{-}write}(c_i, p, s)}{\ty{Unit}@\Trusted}{E_p \cup E_s \cup \{\eff{Fs}\}}
+  \hastype{\Gamma}{C}{\Trusted}{\kw{perform}\; \eff{Fs}.\kw{fs\text{-}write}(c_i, p, s)}{\ty{Unit}@\Trusted}{E_p \cup E_s \cup \{\eff{Fs}\}}
 }
-\\[6pt]
+\\[5pt]
 \irule{T-Infer}{
   \begin{array}{c}
   C(c_i) = \capty{LlmCap}\langle N \rangle \quad N > 0 \quad pc = \Trusted \quad \kw{ValidSchema}(T) \\
-  \hastype{\Gamma}{C}{pc}{q}{\ty{Str}@\Trusted}{E_q} \quad
+  \hastype{\Gamma}{C}{\Trusted}{q}{\ty{Str}@\Trusted}{E_q} \quad
+  \hastype{\Gamma}{C}{\Trusted}{x}{\ty{Str}@\tau_x}{E_x}
+  \end{array}
+}{
+  \hastype{\Gamma}{C}{\Trusted}{\kw{perform}\; \eff{Infer}.\kw{infer}(c_i, T, q, x)}{T@\Untrusted}{E_q \cup E_x \cup \{\eff{Infer}\}}
+}
+\\[5pt]
+\irule{T-McpCall}{
+  \begin{array}{c}
+  C(c_i) = \capty{McpCap}\langle sv, \mathcal{T}, cl_0 \rangle \quad tl \in \mathcal{T} \quad cl \sqsubseteq_{\mathrm{clr}} cl_0 \\
   \hastype{\Gamma}{C}{pc}{x}{\ty{Str}@\tau_x}{E_x}
   \end{array}
 }{
-  \hastype{\Gamma}{C}{pc}{\kw{perform}\; \eff{Infer}.\kw{infer}(c_i, T, q, x)}{T@\Untrusted}{E_q \cup E_x \cup \{\eff{Infer}\}}
+  \hastype{\Gamma}{C}{pc}{\kw{perform}\; \eff{Mcp}.\kw{mcp\text{-}call}(c_i, sv, tl, cl, x)}{\ty{Str}@\Untrusted}{E_x \cup \{\eff{Mcp}\}}
+}
+\\[5pt]
+\irule{T-BreakGlass}{
+  \begin{array}{c}
+  C(c_i) = \capty{BreakGlassCap}\langle sc_0, ac, u \rangle \quad \kw{scopeMatch}(sc, sc_0) \quad u > 0 \\
+  pc = \Trusted \qquad \hastype{\Gamma}{C}{\Trusted}{r}{\ty{Str}@\Trusted}{E_r}
+  \end{array}
+}{
+  \hastype{\Gamma}{C}{\Trusted}{\kw{perform}\; \eff{BreakGlass}.\kw{break\text{-}glass}(c_i, sc, r)}{\ty{Bool}@\Trusted}{E_r \cup \{\eff{BreakGlass}\}}
+}
+\\[5pt]
+\irule{T-CapGrant}{
+  \begin{array}{c}
+  C(c_i) = \capty{ApprovalCap}\langle ch \rangle \quad pc = \Trusted \quad \hastype{\Gamma}{C}{\Trusted}{r}{\ty{Str}@\Trusted}{E_r} \\
+  \hastype{\Gamma}{c_{\mathrm{req}} :: C}{\Trusted}{e}{T@\tau}{E_e}
+  \end{array}
+}{
+  \hastype{\Gamma}{C}{\Trusted}{\kw{let}\; c_{\mathrm{jit}} = \kw{request\text{-}cap\text{-}grant}(c_i, c_{\mathrm{req}}, r)\; \kw{in}\; e}{T@\tau}{E_r \cup E_e \cup \{\eff{HumanApproval}\}}
 }
 \end{gather*}
-\caption{Core typing, OCap, and taint-tracking inference rules of $\lhbg$.}
+\caption{Core and enterprise static typing, OCap, and information-flow inference rules of $\lhbg$.}
 \label{fig:typing}
-\end{figure}
+\end{figure*}
 
-Figure~\ref{fig:typing} presents the core inference rules matching the specifications in \texttt{docs/02\_ocap\_taint\_spec.md} and \texttt{docs/04\_neuro\_symbolic.md}. Crucially:
+Figure~\ref{fig:typing} presents the key inference rules. Crucially:
 \begin{itemize}
-  \item \textsc{T-If} raises the program counter to $pc' = pc \tjoin \tau_c$, blocking implicit flows into sensitive sinks (\textsc{T-FsWrite}, \textsc{T-Infer}, \textsc{T-NetPost}).
-  \item \textsc{T-NetGet} and \textsc{T-Infer} unconditionally assign return taint $\Untrusted$.
-  \item \textsc{T-FsWrite} requires both payload taint $\Trusted$ and $pc = \Trusted$, plus an in-scope $\capty{FsCap}$ with write permission.
-  \item \textsc{T-Sanitize} is the unique rule that lowers taint from $\Untrusted$ to $\Trusted$.
+  \item \textsc{T-If} raises $pc' = pc \tjoin \tau_c$ across both branches, statically preventing untrusted conditions from triggering any sensitive sink (\textsc{T-FsWrite}, \textsc{T-NetPost}, \textsc{T-Infer}, \textsc{T-BreakGlass}, \textsc{T-CapGrant}).
+  \item \textsc{T-McpCall} enforces both static tool allowlists ($tl \in \mathcal{T}$) and clearance containment ($cl \sqsubseteq_{\mathrm{clr}} cl_0$), and unconditionally returns $\ty{Str}@\Untrusted$.
+  \item \textsc{T-CapGrant} allows controlled, auditable Just-in-Time escalation: the workflow suspends to obtain an explicit Owner signature over the BLAKE3-pinned continuation and requested scope $c_{\mathrm{req}}$, while downstream uses of $c_{\mathrm{jit}}$ are still statically checked against $c_{\mathrm{req}}$.
+  \item \textsc{T-Sanitize} is the unique declassification rule ($\Untrusted \to \Trusted$).
 \end{itemize}
 
-\subsection{Security Theorems}
+\subsection{Mechanized Security Theorems (Lean~4)}
 
-We say a runtime state $\sigma$ is \emph{capability-consistent} with static capability context $C$, written $\sigma \models_{\mathrm{cap}} C$, iff for every index $i < |C|$, $\Sigma_{\text{cap}}(i) \caple C(i)$. We say an observable trace event $\mathit{ev}$ is \emph{authorized by $C$}, written $\mathsf{Authorized}(C, \mathit{ev})$, iff:
-\begin{itemize}
-  \item $\mathit{ev} \in \{\kw{none}, \kw{sanitize}(p)\}$, or
-  \item $\mathit{ev} = \kw{net}(h, \mathit{meth})$ and $\exists\, c_i \in C,\; c_i = \capty{NetCap}\langle h_0, M \rangle \land \kw{hostMatch}(h, h_0) \land \mathit{meth} \in M$, or
-  \item $\mathit{ev} = \kw{fsWrite}(d, \tau)$ and $\exists\, c_i \in C,\; c_i = \capty{FsCap}\langle d_0, m \rangle \land \kw{dirSubpath}(d, d_0) \land \texttt{"w"} \in m$, or
-  \item $\mathit{ev} = \kw{infer}(k)$ and $\exists\, c_i \in C,\; c_i = \capty{LlmCap}\langle N \rangle \land k \le N$.
-\end{itemize}
+We define $\mathsf{Authorized}(C, \mathit{ev})$ to hold iff $\mathit{ev} \in \{\kw{none}, \kw{sanitize}(p)\}$ or there exists $c \in C$ whose static scope (host/method, directory/mode, token budget, MCP tool/clearance, or break-glass scope/uses) authorizes $\mathit{ev}$. All theorems below are mechanically proved in Lean~4 v4.36.0 (\texttt{paper/proofs/Hbg/Theorems.lean}) with zero external dependencies and zero \texttt{sorry}/\texttt{admit}/custom \texttt{axiom}.
 
-\begin{lemma}[Type and Taint Preservation]
+\begin{lemma}[Type, PC, and Taint Preservation]
 \label{lem:preservation}
-If $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$, $\sigma \models_{\mathrm{cap}} C$, and $\step{\sigma}{e}{\mathit{ev}}{\sigma'}{e'}$, then there exist $\tau' \tle \tau$ and $E' \subseteq E$ such that $\hastype{\Gamma}{C}{pc}{e'}{T@\tau'}{E'}$ under lexically scoped capability attenuation. Mechanized in Lean~4 as \texttt{Hbg.type\_preservation} (\texttt{paper/proofs/Hbg/Theorems.lean}).
+If $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$ and $\step{\sigma}{e}{\mathit{ev}}{\sigma'}{e'}$, then there exists $\tau' \tle \tau$ such that $\hastype{\Gamma}{C}{pc}{e'}{T@\tau'}{E'}$ ($E' \subseteq E$). Supporting lemmas include PC antimonotonicity (\texttt{hasTypePC\_pc\_antimono}), context taint monotonicity (\texttt{hasTypePC\_ctx\_mono}), and De Bruijn weakening/substitution (\texttt{hasTypePC\_shift}, \texttt{hasTypePC\_subst}). Mechanized as \texttt{Hbg.type\_preservation\_pc} and \texttt{Hbg.type\_preservation}.
 \end{lemma}
 
 \begin{theorem}[Capability Safety]
 \label{thm:cap-safety}
-If $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$ and $\step{\sigma}{e}{\mathit{ev}}{\sigma'}{e'}$, then $\mathsf{Authorized}(C, \mathit{ev})$. By induction over Lemma~\ref{lem:preservation} and transitivity of $\caple$, every event along any multi-step trace $\multistep{\sigma}{e}{\overline{\mathit{ev}}}{\sigma^*}{e^*}$ is authorized by the initial capability context $C$. Mechanized in Lean~4 as \texttt{Hbg.capability\_safety} and \texttt{Hbg.star\_capability\_safety} in \texttt{paper/proofs/Hbg/Theorems.lean}.
+If $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$ and $\step{\sigma}{e}{\mathit{ev}}{\sigma'}{e'}$, then $\mathsf{Authorized}(C, \mathit{ev})$. By induction over Lemma~\ref{lem:preservation}, every event $\mathit{ev} \in \overline{\mathit{ev}}$ along any multi-step trace $\multistep{\sigma}{e}{\overline{\mathit{ev}}}{\sigma^*}{e^*}$ is authorized by the initial capability context $C$ (including effects inside arbitrarily nested \texttt{attenuate} scopes, via transitivity of $\caple$ and \texttt{authorized\_of\_capBounded}). Mechanized as \texttt{Hbg.capability\_safety} and \texttt{Hbg.star\_capability\_safety}.
 \end{theorem}
 
-\begin{proof}[Proof Sketch]
-By structural induction on the small-step transition $\step{\sigma}{e}{\mathit{ev}}{\sigma'}{e'}$ and inversion on the typing derivation $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$. Non-effectful steps emit $\kw{none}$, trivially authorized. Inside a lexically scoped \textsc{E-Attenuate} block, $\caple$-transitivity (\texttt{CapScope.attenuates\_trans}) and \texttt{authorized\_of\_capBounded} lift authorization from the attenuated child scope back to $C$. For \textsc{E-NetGet}, \textsc{E-NetPost}, \textsc{E-FsWrite}, and \textsc{E-Infer}, inversion yields a capability $c_i \in C$ whose static scope authorizes the step. Multi-step safety (\texttt{Hbg.star\_capability\_safety}) follows by induction using \texttt{Hbg.type\_preservation}.
-\end{proof}
-
-\begin{theorem}[Taint Non-Interference]
+\begin{theorem}[Explicit Taint Non-Interference]
 \label{thm:taint-ni}
-If $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$ and $\step{\sigma}{e}{\kw{fsWrite}(d, \tau_v)}{\sigma'}{e'}$, then $\tau_v = \Trusted$ (and analogously for $\kw{netPost}(h, \tau_v)$). Consequently, no $\Untrusted$ value originating from $\eff{Net}$ or $\eff{Infer}$ can reach a sensitive sink (\texttt{fs-write}, \texttt{net-post}) without passing through an explicit \texttt{Sanitizer} boundary. Mechanized in Lean~4 as \texttt{Hbg.taint\_non\_interference}, \texttt{Hbg.taint\_non\_interference\_net\_post}, and \texttt{Hbg.star\_taint\_non\_interference} in \texttt{paper/proofs/Hbg/Theorems.lean}.
+If $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$ and $\step{\sigma}{e}{\mathit{ev}}{\sigma'}{e'}$ where $\mathit{ev}$ is $\kw{fsWrite}(d, \tau_v)$, $\kw{netPost}(h, \tau_v)$, or $\kw{breakGlass}(sc, \tau_v)$, then $\tau_v = \Trusted$. By Lemma~\ref{lem:preservation}, the same holds for every event in any multi-step trace $\multistep{\sigma}{e}{\overline{\mathit{ev}}}{\sigma^*}{e^*}$. Consequently, no $\Untrusted$ value from $\eff{Net}$, $\eff{Infer}$, or $\eff{Mcp}$ can reach a sensitive sink without passing through an explicit \texttt{Sanitizer}. Mechanized as \texttt{Hbg.taint\_non\_interference}, \texttt{Hbg.taint\_non\_interference\_net\_post}, \texttt{Hbg.taint\_non\_interference\_break\_glass}, and \texttt{Hbg.star\_taint\_non\_interference}.
 \end{theorem}
 
-\begin{proof}[Proof Sketch]
-By structural induction on the step derivation $\step{\sigma}{e}{\kw{fsWrite}(d, \tau_v)}{\sigma'}{e'}$ together with inversion on the typing derivation. In the base case \textsc{E-FsWrite}, the payload is a value $s^{\tau_v}$; inversion on \textsc{T-FsWrite} requires $\hastype{\Gamma}{C}{pc}{s^{\tau_v}}{\ty{Str}@\Trusted}{E_s}$, and inversion on \textsc{T-Val} forces $\tau_v = \Trusted$. In all congruence steps (\textsc{E-Let}, \textsc{E-If}, \textsc{E-Attenuate}, \textsc{E-Sanitize}, etc.), the inductive hypothesis applies directly to the sub-expression emitting $\kw{fsWrite}(d, \tau_v)$. Multi-step non-interference (\texttt{Hbg.star\_taint\_non\_interference}) follows by induction using \texttt{Hbg.type\_preservation}.
-\end{proof}
-
-\paragraph{Mechanization Artifact.}
-The standalone Lean~4 (v4.36.0, zero external dependencies) development in \texttt{paper/proofs/Hbg/} comprises \texttt{Syntax.lean} (De Bruijn expressions, taint lattice, capability attenuation preorder with reflexivity and transitivity), \texttt{Semantics.lean} (\texttt{Step} and \texttt{StarStep}), \texttt{TypeSystem.lean} (\texttt{HasType} and \texttt{Authorized}), and \texttt{Theorems.lean} (context taint monotonicity, De Bruijn shifting/substitution, \texttt{capability\_safety}, \texttt{taint\_non\_interference}, \texttt{type\_preservation}, and multi-step theorems). Building with \texttt{lake build} succeeds with 0 warnings/errors and 0 occurrences of \texttt{sorry}, \texttt{admit}, or custom \texttt{axiom}.
+\begin{theorem}[Implicit-Flow Sink Protection]
+\label{thm:implicit-flow}
+If $\hastype{\Gamma}{C}{\Untrusted}{e}{T@\tau}{E}$ and $\multistep{\sigma}{e}{\overline{\mathit{ev}}}{\sigma^*}{e^*}$, then for every event $\mathit{ev} \in \overline{\mathit{ev}}$, $\neg \mathsf{IsSensitiveSink}(\mathit{ev})$. Thus, untrusted control flow (e.g., branching on an unsanitized LLM, network, or Atlas MCP response) can never trigger \texttt{fs-write}, \texttt{net-post}, or \texttt{break-glass}. Mechanized as \texttt{Hbg.implicit\_flow\_sink\_protection} and \texttt{Hbg.star\_implicit\_flow\_sink\_protection}.
+\end{theorem}

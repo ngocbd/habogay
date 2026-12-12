@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use Habogay (hbg) or its Lean 4 formalization in your research or production systems, please cite this work."
+title: "Habogay: Unifying Object Capabilities, Information-Flow Taint, and Durable Algebraic Effects in a Content-Addressed IR for Enterprise AI Agents"
+type: software
+authors:
+  - family-names: "Bui"
+    given-names: "Dinh Ngoc"
+    alias: "ngocbd"
+version: "1.1.0"
+date-released: "2026-12-12"
+license: MIT
+repository-code: "https://github.com/ngocbd/habogay"
+url: "https://github.com/ngocbd/habogay"
+keywords:
+  - programming-languages
+  - object-capabilities
+  - information-flow-control
+  - algebraic-effects
+  - durable-execution
+  - content-addressed-ir
+  - ai-agents
+  - lean4
+  - rust
+  - bunjs

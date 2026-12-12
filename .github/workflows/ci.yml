@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-and-bun:
+    name: Rust Kernel + @habogay/bun SDK + Benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: oven-sh/setup-bun@v2
+      - name: Rust clippy (zero warnings)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Rust test suite
+        run: cargo test --all-targets
+      - name: Build release binary
+        run: cargo build --release
+      - name: BunJS SDK test suite
+        working-directory: packages/habogay-bun
+        run: bun test
+      - name: Empirical security & latency benchmark check
+        run: bun run benchmarks/run_benchmarks.ts
+
+  lean4-proofs:
+    name: Lean 4 Mechanized Proofs (Zero Sorry/Axiom)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan & Lean 4 toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build Lean 4 proofs
+        working-directory: paper/proofs
+        run: lake build
+      - name: Audit zero sorry/admit/axiom
+        working-directory: paper/proofs
+        run: |
+          if grep -rnE "\b(sorry|admit|axiom)\b" Hbg/; then
+            echo "Found forbidden sorry/admit/axiom!"
+            exit 1
+          fi
+          lake env lean --stdin <<'EOF'
+          import Hbg
+          #print axioms Hbg.capability_safety
+          #print axioms Hbg.taint_non_interference
+          #print axioms Hbg.taint_non_interference_net_post
+          #print axioms Hbg.taint_non_interference_break_glass
+          #print axioms Hbg.implicit_flow_sink_protection
+          #print axioms Hbg.type_preservation
+          #print axioms Hbg.star_capability_safety
+          #print axioms Hbg.star_taint_non_interference
+          #print axioms Hbg.star_implicit_flow_sink_protection
+          EOF

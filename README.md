@@ -1,11 +1,44 @@
 # Habogay (`hbg`)
 
-**Habogay** is an AI-native, content-addressed programming language and formally verified core calculus ($\lambda_{\text{HBG}}$) that unifies four primitives into a single static type-and-effect system:
+[![CI](https://github.com/ngocbd/habogay/actions/workflows/ci.yml/badge.svg)](https://github.com/ngocbd/habogay/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Lean 4](https://img.shields.io/badge/Lean%204-v4.36.0%20%7C%200%20sorry-brightgreen.svg)](./paper/proofs/Hbg/Theorems.lean)
+[![Rust](https://img.shields.io/badge/Rust-zero%20unsafe-orange.svg)](./crates/hbg/src/lib.rs)
+[![BunJS SDK](https://img.shields.io/badge/BunJS-%40habogay%2Fbun-f9f1e1.svg)](./packages/habogay-bun/README.md)
 
-1. **Algebraic Effects** (`Net`, `Fs`, `Clock`, `HumanApproval`, `Infer`) with one-shot delimited continuations.
-2. **Fine-Grained Object Capabilities (OCap)**: statically scoped, attenuable capability tokens (`NetCap`, `FsCap`, `LlmCap`, `ClockCap`, `ApprovalCap`) with zero ambient authority.
-3. **Static Information-Flow Taint Tracking**: two-point security lattice (`Trusted ⊑ Untrusted`), explicit & implicit flow protection, mandatory `Untrusted` return taint on `Net` and `Infer<T>`, and audited `Sanitizer` declassification boundaries before sensitive sinks.
-4. **Content-Addressed IR (CA-IR)**: canonical De Bruijn normalization with domain-separated **BLAKE3-256** hashes covering AST + effect rows + OCap constraints + taint signatures, enabling alpha-invariant identity and tamper-evident **Durable Execution** (`checkpoint` / `resume`).
+**Habogay (`hbg`)** is an AI-native, content-addressed programming language, formally verified core calculus ($\lambda_{\text{HBG}}$), and zero-`unsafe` Rust authorization & execution kernel designed to embed directly into production **TypeScript / BunJS** enterprise services.
+
+It unifies four primitives into a single static type-and-effect system:
+
+1. **Algebraic Effects** (`Net`, `Fs`, `Clock`, `HumanApproval`, `Infer`, `Mcp`, `BreakGlass`) with one-shot delimited continuations.
+2. **Fine-Grained Object Capabilities (OCap):** statically scoped, attenuable capability tokens (`NetCap`, `FsCap`, `LlmCap`, `McpCap` with organizational clearance partial order `public ⊑ internal ⊑ dept ⊑ executive` defeating Confused Deputy attacks, `BreakGlassCap` for audited emergency overrides, and Just-in-Time owner grants via `request-cap-grant`).
+3. **Static Information-Flow Taint Tracking:** two-point integrity lattice (`Trusted ⊑ Untrusted`), explicit + implicit-flow (`pc`) protection across sensitive sinks, mandatory `Untrusted` return taint on `Net`, `Infer<T>`, and `Mcp` (e.g., Atlas), and audited `Sanitizer` declassification boundaries.
+4. **Content-Addressed IR (CA-IR):** canonical De Bruijn normalization with domain-separated **BLAKE3-256** hashes covering AST + effect rows + OCap constraints + taint signatures, enabling alpha-invariant identity and tamper-evident **Durable Execution** (`checkpoint` / `resume`).
+
+---
+
+## Academic Paper & arXiv Submission Package
+
+> **Habogay: Unifying Object Capabilities, Information-Flow Taint, and Durable Algebraic Effects in a Content-Addressed IR for Enterprise AI Agents**
+
+- **Compiled Publication PDF (9 pages):** [`paper/habogay.pdf`](./paper/habogay.pdf)
+- **Ready-to-Upload arXiv Bundle (`cs.PL` / `cs.CR` / `cs.AI`):** [`paper/habogay-arxiv-submission.tar.gz`](./paper/habogay-arxiv-submission.tar.gz)
+- **LaTeX Source & BibTeX:** [`paper/main.tex`](./paper/main.tex), [`paper/calculus.tex`](./paper/calculus.tex), [`paper/type_system.tex`](./paper/type_system.tex), [`paper/references.bib`](./paper/references.bib)
+- **Rebuild PDF & arXiv Tarball:** `cd paper && make arxiv`
+
+---
+
+## Key Verification & Empirical Results
+
+| Dimension | Result | Artifact / Reproducibility |
+| :--- | :--- | :--- |
+| **Lean 4 Formal Proofs** | **1,484 LOC**, **0 `sorry`**, **0 `admit`**, **0 custom `axiom`** | [`paper/proofs/Hbg/`](./paper/proofs/Hbg/) (`lake build`) |
+| **Security Attack Suite** | **20 / 20 (100.0%)** blocked (taint, implicit flow, OCap, MCP clearance, IAM injection, checkpoint tamper/replay, break-glass budget) | [`benchmarks/results.json`](./benchmarks/results.json) |
+| **Static Check Latency** | **3.13 ms** median (`4.96 ms` p95) via `target/release/hbg` from BunJS | `bun run benchmarks/run_benchmarks.ts` |
+| **Durable SQLite Cycle** | **10.98 ms** median full suspend → `bun:sqlite` → BLAKE3-verified resume (`11.7 KB` checkpoint) | [`packages/habogay-bun/`](./packages/habogay-bun/) |
+| **Token Efficiency** | **48.3% fewer tokens** (`322` vs `623`) & **62.7% fewer LOC** (`25` vs `67`) vs equivalent Python+LangGraph | [`benchmarks/run_benchmarks.ts`](./benchmarks/run_benchmarks.ts) |
+| **Rust Kernel Quality** | `#![forbid(unsafe_code)]`, `cargo clippy -- -D warnings` clean, **9 / 9** tests pass | [`crates/hbg/`](./crates/hbg/) |
+| **BunJS SDK Quality** | **8 / 8** tests (**54 assertions**) pass (`WorkflowBuilder`, `injectCapabilities`, `InMemoryCheckpointStore`, `SqliteCheckpointStore`) | [`packages/habogay-bun/test/habogay.test.ts`](./packages/habogay-bun/test/habogay.test.ts) |
 
 ---
 
@@ -13,105 +46,136 @@
 
 ```text
 habogay/
-├── docs/                           # Milestone 1 + v1.1: Docs-First Specification (BNF + wire format)
+├── docs/                           # Docs-First Specifications (BNF, .hbgb wire format, OCap/Taint, Enterprise)
 │   ├── 00_manifesto.md
 │   ├── 01_ca_ir_spec.md
 │   ├── 02_ocap_taint_spec.md
 │   ├── 03_effects_durable.md
 │   ├── 04_neuro_symbolic.md
 │   └── 05_enterprise_governance.md # McpCap (Atlas), BreakGlassCap, JIT CapGrant & BunJS Host Bridge
-├── examples/                       # Milestone 2 + Enterprise Workflows
+├── examples/                       # Canonical & Enterprise .hbg Workflows
 │   ├── 01_safe_agent.hbg
 │   ├── 02_prompt_injection_fail.hbg
 │   ├── 03_cap_escalation_fail.hbg
 │   ├── 04_durable_approval.hbg
 │   ├── 05_enterprise_atlas_workflow.hbg
 │   └── 06_enterprise_break_glass.hbg
-├── paper/                          # Milestone 3 & 3.5: Academic Paper + Lean 4 Mechanized Proofs
-│   ├── main.tex
-│   ├── calculus.tex
-│   ├── type_system.tex
-│   └── proofs/                     # Standalone Lean 4 (v4.36.0) project — zero Mathlib, zero sorry
+├── paper/                          # Publication-Ready Paper + arXiv Tarball + Lean 4 Proofs
+│   ├── habogay.pdf                 # Compiled 9-page publication PDF
+│   ├── habogay-arxiv-submission.tar.gz
+│   ├── main.tex / calculus.tex / type_system.tex / references.bib / Makefile
+│   └── proofs/                     # Standalone Lean 4 (v4.36.0) mechanization — zero Mathlib, zero sorry
 │       ├── lakefile.lean
 │       ├── lean-toolchain
 │       ├── Hbg.lean
-│       └── Hbg/
-│           ├── Syntax.lean
-│           ├── Semantics.lean
-│           ├── TypeSystem.lean
-│           └── Theorems.lean
-├── crates/hbg/                     # Milestone 4: Zero-unsafe Rust Reference Kernel
+│       └── Hbg/{Syntax,Semantics,TypeSystem,Theorems}.lean
+├── crates/hbg/                     # Zero-unsafe Rust Reference Kernel (`hbg` CLI & library)
 │   ├── Cargo.toml
-│   ├── src/
-│   │   ├── lib.rs
-│   │   ├── ast.rs
-│   │   ├── bridge.rs               # NDJSON stdio Host Effect Bridge for BunJS / external MCP & LLM
-│   │   ├── parser.rs
-│   │   ├── hash.rs
-│   │   ├── check.rs
-│   │   ├── eval.rs
-│   │   └── main.rs
-│   └── tests/
-│       └── integration.rs
-└── packages/habogay-bun/           # BunJS TypeScript SDK (@habogay/bun)
-    ├── package.json
-    ├── README.md
-    ├── src/
-    │   ├── index.ts                # HabogayClient (Bun.spawn NDJSON bridge + runWithStore/resumeFromStore)
-    │   ├── builder.ts              # Fluent TypeScript WorkflowBuilder -> .hbg compiler
-    │   ├── iam.ts                  # authorityFromIamPrincipal + injectCapabilities security boundary
-    │   └── checkpoint_store.ts     # CheckpointStore (InMemoryCheckpointStore + bun:sqlite SqliteCheckpointStore)
-    └── test/habogay.test.ts
+│   ├── src/{lib,ast,bridge,parser,hash,check,eval,main}.rs
+│   └── tests/integration.rs
+├── packages/habogay-bun/           # Production TypeScript / BunJS SDK (`@habogay/bun`)
+│   ├── package.json / README.md
+│   ├── src/{index,builder,iam,checkpoint_store}.ts
+│   └── test/habogay.test.ts
+├── benchmarks/                     # Reproducible Security, Latency & Token Benchmarks
+│   ├── run_benchmarks.ts
+│   └── results.json
+├── .github/workflows/ci.yml        # GitHub Actions CI (Rust clippy/test, Bun test, Benchmarks, Lean 4 audit)
+├── CITATION.cff / LICENSE / SECURITY.md / CONTRIBUTING.md
 ```
 
 ---
 
 ## Quickstart
 
-### 1. Build & Test the Rust Reference Kernel (`hbg`)
+### 1. Build & Test the Rust Kernel (`hbg`)
 
 ```bash
+cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
+cargo build --release
 ```
 
 ### 2. Run the `hbg` CLI on Canonical & Enterprise Examples
 
 ```bash
 # Compute alpha-invariant BLAKE3 content hashes (De Bruijn CA-IR)
-cargo run -- hash examples/01_safe_agent.hbg
+./target/release/hbg hash examples/01_safe_agent.hbg
 
-# Static verification (PASS) & execution of the safe email-triage agent
-cargo run -- check examples/01_safe_agent.hbg
-cargo run -- run   examples/01_safe_agent.hbg
+# Static verification (PASS) & execution of the safe agent
+./target/release/hbg check examples/01_safe_agent.hbg
+./target/release/hbg run   examples/01_safe_agent.hbg
 
-# Static rejection of prompt injection (FAILS with E_TAINT_SINK_VIOLATION)
-cargo run -- check examples/02_prompt_injection_fail.hbg
+# Static rejection of prompt injection (FAILS: E_TAINT_SINK_VIOLATION)
+./target/release/hbg check examples/02_prompt_injection_fail.hbg
 
-# Static rejection of unauthorized network host (FAILS with E_CAP_SCOPE_VIOLATION)
-cargo run -- check examples/03_cap_escalation_fail.hbg
+# Static rejection of unauthorized network host (FAILS: E_CAP_SCOPE_VIOLATION)
+./target/release/hbg check examples/03_cap_escalation_fail.hbg
 
-# Durable execution: Step 1 -> suspend on HumanApproval -> checkpoint -> separate-process resume -> Step 2
-cargo run -- run    examples/04_durable_approval.hbg --checkpoint /tmp/out/checkpoint.json
-cargo run -- resume /tmp/out/checkpoint.json --input "approved"
-
-# Enterprise Atlas MCP + JIT Owner Capability Grant (suspend -> approve/deny -> execute Action X)
-cargo run -- run    examples/05_enterprise_atlas_workflow.hbg --checkpoint /tmp/out/atlas.ckpt.json
-cargo run -- resume /tmp/out/atlas.ckpt.json --input "approved"
+# Enterprise Atlas MCP + JIT Owner Capability Grant (suspend -> approve -> execute Action X)
+./target/release/hbg run    examples/05_enterprise_atlas_workflow.hbg --checkpoint /tmp/out/atlas.ckpt.json
+./target/release/hbg resume /tmp/out/atlas.ckpt.json --input "approved"
 
 # Enterprise Break-Glass emergency bypass with immutable BLAKE3-pinned compliance audit
-cargo run -- run    examples/06_enterprise_break_glass.hbg
+./target/release/hbg run    examples/06_enterprise_break_glass.hbg
 ```
 
-### 3. Embed Inside a BunJS Codebase (`@habogay/bun`)
+### 3. Embed in a TypeScript / BunJS Enterprise Backend (`@habogay/bun`)
 
 ```bash
-cargo build
 cd packages/habogay-bun && bun test
 ```
 
-See [`packages/habogay-bun/README.md`](./packages/habogay-bun/README.md) and [`docs/05_enterprise_governance.md`](./docs/05_enterprise_governance.md) for full BunJS integration examples (`WorkflowBuilder`, IAM `injectCapabilities`, `SqliteCheckpointStore` / `InMemoryCheckpointStore`, live Atlas MCP clients, OpenAI/Gemini/vLLM structured `Infer`, and Compliance webhooks).
+```ts
+import {
+  authorityFromIamPrincipal,
+  Cap,
+  defineWorkflow,
+  Expr,
+  HabogayClient,
+  injectCapabilities,
+  SqliteCheckpointStore,
+} from "@habogay/bun";
 
-### 4. Verify the Lean 4 Formal Proofs
+const hbg = new HabogayClient();
+const store = new SqliteCheckpointStore("./habogay_checkpoints.sqlite");
+
+// 1. Authoritative corporate IAM baseline capabilities (NEVER trusted from LLM)
+const authority = authorityFromIamPrincipal({
+  userId: "emp-a",
+  department: "dept-a",
+  clearance: "dept-a",
+  atlasTools: ["policy.query", "org.lookup"],
+  workspaceDir: "/tmp/out/dept-a",
+  ownerApprovalChannel: "owner-dept-a",
+});
+
+// 2. Build in TypeScript (or receive LLM-generated .hbg) and seal with IAM caps
+const plan = defineWorkflow("po_workflow")
+  .stepMcpCall("rules", "atlas", "policy.query", "PO 120M VND rule")
+  .stepSanitize("clean-why", "strict-text", Expr.ref("rules"))
+  .stepRequestCapGrant("jit-fin", "approval", Cap.fs("/tmp/out/finance-po", "w"), Expr.ref("clean-why"))
+  .stepFsWrite("done", "jit-fin", "/tmp/out/finance-po/po_120m.txt", Expr.ref("clean-why"))
+  .returns("Str@Trusted", Expr.str("PO_EXECUTED"));
+
+const sealed = injectCapabilities(plan.buildBody(), { authority, retType: plan.getReturnType() });
+
+// 3. Verify & execute with live Atlas MCP handler + durable SQLite checkpointing
+const { outcome, checkpointId } = await hbg.runWithStore(sealed, {
+  store,
+  handlers: {
+    mcp: async ({ tool, clearance, payload }) =>
+      atlasMcpClient.callTool(tool, { query: payload, clearance }),
+  },
+});
+
+// 4. Later, when Owner clicks Approve in Slack/UI:
+if (outcome.status === "suspended" && checkpointId) {
+  await hbg.resumeFromStore(store, checkpointId, "approved");
+}
+```
+
+### 4. Verify the Lean 4 Mechanized Proofs
 
 ```bash
 cd paper/proofs
@@ -119,25 +183,30 @@ lake build
 grep -rnE "\b(sorry|admit|axiom)\b" Hbg/ || echo "CLEAN: 0 matches"
 ```
 
+Verified theorems (`#print axioms` audit):
+- `Hbg.capability_safety` — `[propext, Quot.sound]`
+- `Hbg.taint_non_interference` / `taint_non_interference_net_post` / `taint_non_interference_break_glass` — `[propext]`
+- `Hbg.implicit_flow_sink_protection` — `[propext]`
+- `Hbg.type_preservation_pc`, `Hbg.star_capability_safety`, `Hbg.star_taint_non_interference`, `Hbg.star_implicit_flow_sink_protection` — `[propext, Classical.choice, Quot.sound]`
+
+### 5. Reproduce Benchmarks
+
+```bash
+cargo build --release
+bun run benchmarks/run_benchmarks.ts
+```
+
 ---
 
-## Verification & Test Summary
+## Citation
 
-### Lean 4 Formal Verification (`paper/proofs/`)
-- **Toolchain:** Lean `v4.36.0` / Lake `5.0.0` (zero external dependencies).
-- **Build status:** `lake build` exits `0` with **0 warnings, 0 errors**.
-- **Audit status:** `grep -rnE "\b(sorry|admit|axiom)\b" paper/proofs/Hbg/` returns **0 matches**.
-- **Verified Theorems & `#print axioms` audit:**
-  - `Hbg.capability_safety` — axioms: `[propext, Quot.sound]`
-  - `Hbg.taint_non_interference` — axioms: `[propext]`
-  - `Hbg.taint_non_interference_net_post` — axioms: `[propext]`
-  - `Hbg.type_preservation` — axioms: `[propext, Classical.choice, Quot.sound]`
-  - `Hbg.star_capability_safety` — axioms: `[propext, Classical.choice, Quot.sound]`
-  - `Hbg.star_taint_non_interference` — axioms: `[propext, Classical.choice, Quot.sound]`
+If you use Habogay (`hbg`), its Lean 4 mechanization, or `@habogay/bun` in your research or production systems, please cite [`CITATION.cff`](./CITATION.cff):
 
-### Rust Kernel Test Suite (`crates/hbg/`)
-- **Safety:** `#![forbid(unsafe_code)]` across library and CLI binary; **0 compiler warnings**.
-- **Integration Tests (`cargo test --all-targets`):** **9 / 9 passed** (alpha-equivalence hashing, examples 01–06, implicit-flow/attenuation/missing-cap checks, one-shot effect handlers, JIT CapGrant approve/deny, MCP tool & clearance enforcement, BreakGlass max-uses exhaustion).
-
-### BunJS SDK Test Suite (`packages/habogay-bun/`)
-- **`bun test`:** **8 / 8 passed (54 assertions)** — live async BunJS `mcp` (Atlas) + `infer` (LLM) + `breakGlass` (Compliance) callbacks over NDJSON Host Bridge, `WorkflowBuilder` TS-to-`.hbg` compilation, `injectCapabilities` defeating malicious LLM self-granted capabilities, `InMemoryCheckpointStore`, and `SqliteCheckpointStore` (`bun:sqlite`) with DB tamper detection and one-shot replay rejection.
+```bibtex
+@misc{bui2026habogay,
+  author       = {Bui, Dinh Ngoc},
+  title        = {Habogay: Unifying Object Capabilities, Information-Flow Taint, and Durable Algebraic Effects in a Content-Addressed IR for Enterprise AI Agents},
+  year         = {2026},
+  howpublished = {\url{https://github.com/ngocbd/habogay}}
+}
+```

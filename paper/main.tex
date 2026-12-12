@@ -2,13 +2,25 @@
 
 \usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
+\usepackage{mathptmx}
 \usepackage{amsmath,amssymb,amsthm}
 \usepackage{mathtools}
 \usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage[expansion=false]{microtype}
 \usepackage{hyperref}
 \usepackage{listings}
 \usepackage{xcolor}
-\usepackage[margin=0.85in]{geometry}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage[margin=0.8in]{geometry}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
 
 % ---- Custom PL Macros ----
 \newcommand{\lhbg}{\lambda_{\text{HBG}}}
@@ -23,6 +35,7 @@
 \newcommand{\tjoin}{\sqcup}
 \newcommand{\tle}{\sqsubseteq}
 \newcommand{\caple}{\preceq_{\mathrm{cap}}}
+\newcommand{\sem}[1]{[\![#1]\!]}
 \newcommand{\hastype}[6]{#1;\; #2;\; #3 \vdash #4 : #5 \mid #6}
 \newcommand{\step}[5]{\langle #1,\; #2 \rangle \xrightarrow{#3} \langle #4,\; #5 \rangle}
 \newcommand{\multistep}[5]{\langle #1,\; #2 \rangle \xrightarrow{#3}{}^* \langle #4,\; #5 \rangle}
@@ -35,19 +48,20 @@
 \newtheorem{proposition}[theorem]{Proposition}
 
 \lstset{
-  basicstyle=\ttfamily\footnotesize,
+  basicstyle=\ttfamily\scriptsize,
   breaklines=true,
   frame=single,
   numbers=none,
   keywordstyle=\bfseries,
   commentstyle=\color{gray},
+  columns=fullflexible
 }
 
-\title{\textbf{Habogay: Unifying Object Capabilities, Information-Flow Taint, and Durable Algebraic Effects in a Content-Addressed IR}}
+\title{\textbf{Habogay: Unifying Object Capabilities, Information-Flow Taint, and Durable Algebraic Effects in a Content-Addressed IR for Enterprise AI Agents}}
 
 \author{
-  Habogay Language Working Group\\
-  \texttt{cs.PL} Preprint Draft
+  Bui Dinh Ngoc \\
+  \texttt{https://github.com/ngocbd/habogay}
 }
 \date{December 2026}
 
@@ -55,86 +69,272 @@
 \maketitle
 
 \begin{abstract}
-Autonomous AI agents routinely combine untrusted external inputs, stochastic Large Language Model (LLM) inference, privileged side effects (filesystem, network, database), and long-running human-in-the-loop workflows. Today's dominant deployment stack---Python scripts wrapped in OS containers and orchestrated by external workflow DAGs---suffers from ambient authority, structural vulnerability to indirect prompt injection, and fragile checkpoint serialization under code evolution.
+Deploying autonomous AI agents inside real enterprise workflows exposes a structural failure in today's agent stack. Organizations must enforce corporate charters and departmental permissions over every agent action, delegate baseline authority to personal agents without freezing urgent exceptions, support human owner approvals, and connect departmental agents via the Model Context Protocol (MCP) to organization-wide intelligence hubs---all without opening the door to indirect prompt injection or Confused Deputy escalation. Patching Python scripts with OS containers, probabilistic prompt guardrails, and external workflow DAG engines leaves ambient authority intact, fails to enforce information-flow integrity, and breaks durable checkpoints under code evolution.
 
-We present \hbg{} (\texttt{hbg}), an AI-native, content-addressed programming language and core calculus $\lhbg$ that unifies four primitives into a single static type-and-effect system: (1) \emph{algebraic effects} with one-shot delimited continuations for all external interactions and neuro-symbolic LLM inference (\texttt{Infer<T>}); (2) statically scoped, attenuable \emph{object capabilities} (OCap); (3) a two-point \emph{information-flow taint lattice} ($\Trusted \tle \Untrusted$) enforcing explicit and implicit flow safety across sensitive sinks unless mediated by an audited \texttt{Sanitizer}; and (4) a De Bruijn--normalized, \textsc{BLAKE3}-addressed intermediate representation enabling alpha-invariant identity and cryptographically pinned \emph{durable execution}. We state and prove \emph{Capability Safety} and \emph{Taint Non-Interference} for $\lhbg$, and evaluate a zero-\texttt{unsafe} Rust reference implementation alongside a mechanized Lean~4 formalization.
+We present \hbg{} (\texttt{hbg}), an AI-native, content-addressed programming language, formal calculus $\lhbg$, and zero-\texttt{unsafe} Rust execution kernel designed to embed directly into production TypeScript/BunJS services. \hbg{} unifies four primitives into a single static type-and-effect system: (1)~\emph{algebraic effects} with one-shot delimited continuations for external I/O, neuro-symbolic LLM inference (\texttt{Infer<T>}), MCP calls, and audited emergency bypass (\texttt{BreakGlass}); (2)~statically scoped, attenuable \emph{object capabilities} (OCap) with organizational clearance partial orders and Just-in-Time (JIT) owner capability grants; (3)~a two-point \emph{information-flow taint lattice} ($\Trusted \tle \Untrusted$) enforcing explicit and implicit flow safety across sensitive sinks unless mediated by an audited \texttt{Sanitizer}; and (4)~a De Bruijn--normalized, \textsc{BLAKE3}-addressed IR enabling alpha-invariant identity and tamper-evident \emph{durable execution}. We mechanize \emph{Capability Safety}, \emph{Explicit Taint Non-Interference}, and \emph{Implicit-Flow Sink Protection} in 1,484 lines of zero-dependency Lean~4 with zero \texttt{sorry}, zero \texttt{admit}, and zero custom \texttt{axiom}. Empirical evaluation on a 20-attack security benchmark demonstrates 100\% deterministic rejection, 3.1--3.8\,ms static check/run latency (11.0\,ms end-to-end durable SQLite suspend/resume), and 48.3\% fewer tokens than an equivalent Python+LangGraph workflow.
 \end{abstract}
 
 \section{Introduction}
 \label{sec:intro}
 
-Autonomous software agents represent a qualitative shift in programming language design requirements. Unlike traditional microservices whose inputs follow narrow schemas and whose control flow is static, an LLM-backed agent ingests arbitrary untrusted text (emails, web pages, issue comments), delegates open-ended reasoning to a probabilistic model, and translates model outputs into privileged system actions.
+Autonomous Large Language Model (LLM) agents are rapidly moving from developer demos into production enterprise workflows: triaging customer communications, evaluating purchase orders against corporate charters, querying internal knowledge bases, and invoking operational APIs. Yet production adoption immediately runs into a four-way governance tension that mainstream stacks (Python/TypeScript + Docker + LangGraph/Temporal + prompt guardrails) cannot resolve cleanly:
 
-Current engineering practice layers three decoupled technologies:
 \begin{enumerate}
-  \item \textbf{Dynamic Host Languages (Python/TypeScript):} Every module exercises ambient authority over the filesystem, network sockets, and secrets.
-  \item \textbf{Coarse OS Sandboxes (Docker/gVisor):} Containers isolate whole processes rather than individual functions or data flows; an agent authorized to read email and write local reports can still be hijacked via indirect prompt injection to write malicious payloads.
-  \item \textbf{External Workflow Engines (LangGraph/Temporal):} Pausing an agent for human approval requires rewriting straight-line code into explicit state machines whose checkpoints break silently when code or module names change.
+  \item \textbf{Policy-Bound Authority vs.\ Operational Flexibility.} Consider an enterprise workflow where employee $A$ wants to execute a sensitive action $X$ (such as issuing a 120M\,VND purchase order) subject to corporate charters and internal regulations. Employee $A$'s personal agent $A_1$ holds baseline delegated permissions $YY$ (e.g., drafting documents in department $A$'s workspace). If $A_1$'s permissions are completely rigid, urgent production incidents stall; if they are loosened to ambient container authority, a single indirect prompt injection~\cite{greshake2023} can hijack $A_1$ into unauthorized writes or data exfiltration.
+  \item \textbf{Confused Deputy Across MCP Hubs.} To verify whether $X$ complies with corporate regulations, $A_1$ queries an organization-wide intelligence hub (\emph{Atlas}) over the Model Context Protocol (MCP)~\cite{anthropic2024mcp}. Because Atlas indexes company-wide data across departments, $A_1$ must be statically confined to approved read-only tools and $A$'s organizational clearance, and Atlas's responses must remain untrusted with respect to $A_1$'s sensitive sinks.
+  \item \textbf{Probabilistic Guardrails Fail Against Prompt Injection.} LLMs merge instructions and untrusted data in one token stream. Runtime ``guardrail LLMs'' and regex filters are probabilistic and bypassable. Without static explicit- and implicit-flow taint tracking~\cite{sabelfeld2003,debenedetti2025camel}, untrusted strings from network responses, MCP hubs, or LLM outputs can flow unchecked into \texttt{fs-write}, \texttt{net-post}, or emergency override triggers.
+  \item \textbf{Fragile Human-in-the-Loop Durability.} When an action exceeds $YY$ and requires owner sign-off, pausing an agent forces engineers to rewrite straight-line logic into explicit DAG state machines whose checkpoints silently drift when code or variable names change.
 \end{enumerate}
 
 \paragraph{Contributions.}
-This paper introduces \hbg{} and makes four contributions:
+We design, formally verify, implement, and evaluate \hbg{} (\texttt{hbg}), making five concrete contributions:
 \begin{itemize}
-  \item \textbf{Unified Calculus ($\lhbg$):} Section~\ref{sec:calculus} defines a De Bruijn--indexed core calculus unifying algebraic effects, fine-grained object capabilities, taint-tracked values, and one-shot delimited continuation capture.
-  \item \textbf{Static Type, OCap, and Taint System:} Section~\ref{sec:typesystem} specifies the judgment $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$, capability attenuation ($\caple$), implicit-flow tracking via $pc$, and audited declassification via \texttt{Sanitizer}, culminating in \textbf{Theorem~\ref{thm:cap-safety} (Capability Safety)} and \textbf{Theorem~\ref{thm:taint-ni} (Taint Non-Interference)}.
-  \item \textbf{Content-Addressed Durable Execution:} Every function and term is normalized to canonical De Bruijn indices and identified by its domain-separated \textsc{BLAKE3}-256 digest covering AST, effect row, OCap constraints, and taint signature. Unhandled \texttt{HumanApproval} effects serialize a tamper-evident continuation checkpoint pinned to the program's \textsc{BLAKE3} hash.
-  \item \textbf{Reference Prototype \& Mechanized Verification:} We implement the \texttt{hbg} toolchain in zero-\texttt{unsafe} Rust and mechanically verify our core security theorems (\texttt{Hbg.capability\_safety}, \texttt{Hbg.taint\_non\_interference}, \texttt{Hbg.type\_preservation}, and their multi-step \texttt{StarStep} extensions) in Lean~4 (\texttt{paper/proofs/Hbg/Theorems.lean}) with zero \texttt{sorry}, zero \texttt{admit}, and zero custom \texttt{axiom} declarations.
+  \item \textbf{Unified Core Calculus ($\lhbg$):} Section~\ref{sec:calculus} defines a De Bruijn--indexed calculus unifying algebraic effects, fine-grained attenuable capabilities (\texttt{NetCap}, \texttt{FsCap}, \texttt{LlmCap}, \texttt{McpCap} with clearance partial order, and \texttt{BreakGlassCap}), one-shot continuations, and taint-tagged runtime values.
+  \item \textbf{Static Type, OCap, and IFC System:} Section~\ref{sec:typesystem} specifies the judgment $\hastype{\Gamma}{C}{pc}{e}{T@\tau}{E}$, capability attenuation $\caple$, JIT owner capability grants (\texttt{request-cap-grant}), implicit-flow tracking via $pc$, and audited declassification via \texttt{Sanitizer}.
+  \item \textbf{Mechanized Lean~4 Proofs:} We formalize $\lhbg$ in 1,484 lines of standalone Lean~4 (v4.36.0, zero external dependencies, zero \texttt{sorry}/\texttt{admit}/custom \texttt{axiom}) and prove \emph{Capability Safety} (Theorem~\ref{thm:cap-safety}), \emph{Explicit Taint Non-Interference} (Theorem~\ref{thm:taint-ni}), \emph{Implicit-Flow Sink Protection} (Theorem~\ref{thm:implicit-flow}), and their multi-step \texttt{StarStep} extensions via \texttt{type\_preservation\_pc}.
+  \item \textbf{Content-Addressed Durable Execution \& BunJS Host Architecture:} Section~\ref{sec:cair} presents canonical De Bruijn \texttt{.hbgb} encoding, domain-separated \textsc{BLAKE3}-256 hashing~\cite{oconnor2020blake3}, tamper-evident checkpoints, and a production TypeScript/BunJS SDK (\texttt{@habogay/bun}) combining an NDJSON stdio Host Effect Bridge, a fluent \texttt{WorkflowBuilder}, backend IAM capability injection (\texttt{injectCapabilities}), and pluggable in-memory / \texttt{bun:sqlite} / SQL checkpoint stores.
+  \item \textbf{Empirical Evaluation:} Section~\ref{sec:eval} evaluates the zero-\texttt{unsafe} Rust kernel across a 20-attack security suite (100\% deterministic rejection), release-build latency and checkpoint benchmarks (3.13\,ms static check, 10.98\,ms full SQLite durable suspend/resume), and token efficiency (48.3\% fewer tokens than Python+LangGraph).
 \end{itemize}
+
+\section{Language Overview and Enterprise Architecture}
+\label{sec:overview}
+
+Rather than requiring engineering teams to rewrite existing applications in a new general-purpose language, \hbg{} is designed as a \textbf{verifiable authorization and execution kernel} embedded inside an existing host backend (in our deployment, a TypeScript/BunJS enterprise stack).
+
+\begin{figure}[t]
+\centering
+\begin{lstlisting}
+(module enterprise_atlas_workflow
+  (schema PolicyVerdict
+    (field decision Str)
+    (field clause Str)
+    (field justification Str))
+
+  (fn main
+    (params)
+    (caps
+      (atlas    (McpCap :server "atlas"
+                        :tools ("policy.query" "org.lookup")
+                        :clearance "dept-a"))
+      (llm      (LlmCap :max-tokens 1024))
+      (dept-fs  (FsCap  :dir "/tmp/out/dept-a" :mode "rw"))
+      (approval (ApprovalCap :channel "owner-dept-a")))
+    (eff Mcp Infer Fs HumanApproval)
+    (ret Str@Trusted)
+    (let ((charter    (perform Mcp mcp-call atlas "policy.query"
+                        "Action X: Create PO 120M VND by Dept A"))
+          (verdict    (perform Infer infer llm PolicyVerdict
+                        "Evaluate charter and return verdict" charter))
+          (raw-why    (get verdict justification))
+          (clean-why  (sanitize :policy "strict-text" raw-why))
+          (draft-done (perform Fs fs-write dept-fs
+                        "/tmp/out/dept-a/po_draft.txt" clean-why))
+          (jit-fin-fs (perform HumanApproval request-cap-grant approval
+                        (FsCap :dir "/tmp/out/finance-po" :mode "w")
+                        clean-why))
+          (exec-done  (perform Fs fs-write jit-fin-fs
+                        "/tmp/out/finance-po/po_120m_approved.txt"
+                        clean-why)))
+      "ACTION_X_EXECUTED_WITH_JIT_CAP")))
+\end{lstlisting}
+\caption{Enterprise workflow in \hbg{}: agent $A_1$ queries Atlas via MCP, evaluates corporate regulations via \texttt{Infer<PolicyVerdict>}, sanitizes the untrusted justification, drafts in baseline \texttt{dept-fs}, and suspends for a one-shot JIT owner capability grant into \texttt{/tmp/out/finance-po}.}
+\label{fig:enterprise-example}
+\end{figure}
+
+Figure~\ref{fig:enterprise-example} shows a complete runnable enterprise workflow (\texttt{05\_enterprise\_atlas\_workflow.hbg}). Four properties stand out:
+\begin{enumerate}
+  \item \textbf{Zero Ambient Authority:} The function header declares the exact baseline capabilities $YY$ (\texttt{atlas}, \texttt{llm}, \texttt{dept-fs}, \texttt{approval}) and effect row (\texttt{Mcp Infer Fs HumanApproval}). In production, our BunJS backend uses \texttt{injectCapabilities()} to overwrite \texttt{(caps ...)} and \texttt{(eff ...)} strictly from verified corporate IAM/JWT records before invoking \texttt{hbg check}, ensuring an LLM can never grant itself extra tools or higher clearance.
+  \item \textbf{Mandatory Taint Declassification:} Both \texttt{mcp-call} (Atlas) and \texttt{infer} (LLM) return $\Untrusted$ values. Removing \texttt{(sanitize :policy "strict-text" raw-why)} causes \texttt{hbg check} to reject the program statically with \texttt{E\_TAINT\_SINK\_VIOLATION}.
+  \item \textbf{Just-in-Time Owner Escalation:} Writing to \texttt{/tmp/out/finance-po} is outside $A_1$'s baseline \texttt{dept-fs}. Instead of holding standing finance privileges, \texttt{request-cap-grant} suspends execution, seals the continuation with the program's \textsc{BLAKE3} hash, and awaits explicit owner approval. Denial terminates cleanly with \texttt{E\_CAP\_GRANT\_DENIED} without minting the capability; approval mints a one-shot \texttt{FsCap} and resumes.
+  \item \textbf{Audited Break-Glass Bypass:} For urgent incidents where blocking on owner approval is unacceptable, an authorized agent may hold a \texttt{BreakGlassCap} (\texttt{06\_enterprise\_break\_glass.hbg}) that executes immediately while decrementing its bounded use count and emitting a mandatory, \textsc{BLAKE3}-pinned audit event to Compliance.
+\end{enumerate}
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=0.55cm and 0.65cm,
+  box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, inner sep=4pt, fill=gray!8},
+  kbox/.style={draw, thick, rounded corners=2pt, align=center, font=\scriptsize\bfseries, inner sep=5pt, fill=blue!8},
+  arr/.style={-{Stealth[length=2mm]}, thick}
+]
+  \node[box] (iam) {Corporate IAM / JWT\\(Baseline $YY$ + Clearance)};
+  \node[box, right=0.55cm of iam] (plan) {LLM Plan / TS\\(\texttt{WorkflowBuilder})};
+  \node[kbox, below=0.55cm of iam, xshift=1.45cm] (inject) {\texttt{injectCapabilities()} $\to$ \texttt{hbg check}\\(Static OCap + Taint + $pc$ Gate)};
+  \node[kbox, below=0.55cm of inject] (kernel) {\texttt{hbg run --host-bridge}\\(Zero-\texttt{unsafe} Rust CEK Kernel)};
+  \node[box, below left=0.6cm and -0.4cm of kernel] (bun) {BunJS Host Callbacks\\Atlas MCP $\cdot$ LLM $\cdot$ Compliance};
+  \node[box, below right=0.6cm and -0.4cm of kernel] (db) {\texttt{CheckpointStore}\\(SQLite / Postgres / Slack)};
+
+  \draw[arr] (iam) |- (inject);
+  \draw[arr] (plan) |- (inject);
+  \draw[arr] (inject) -- node[right, font=\tiny]{Pass} (kernel);
+  \draw[arr] (kernel) -- node[left, font=\tiny, align=right]{NDJSON\\Untrusted} (bun);
+  \draw[arr] (bun) -- (kernel);
+  \draw[arr] (kernel) -- node[right, font=\tiny, align=left]{BLAKE3\\Suspend/Resume} (db);
+  \draw[arr] (db) -- (kernel);
+\end{tikzpicture}}
+\caption{Production architecture embedding the zero-\texttt{unsafe} Rust \hbg{} kernel inside a BunJS enterprise service.}
+\label{fig:arch}
+\end{figure}
+
+Figure~\ref{fig:arch} illustrates how \hbg{} runs inside a BunJS backend via \texttt{@habogay/bun}. The TypeScript host retains all business logic, Atlas MCP connectivity, LLM provider SDKs, and Slack/DB integrations, while the Rust kernel acts as an isolated, formally grounded policy enforcement and durable continuation engine.
 
 \input{calculus}
 \input{type_system}
 
-\section{Content-Addressed IR and Durable Execution}
+\section{Content-Addressed IR, Durable Execution, and BunJS Host Bridge}
 \label{sec:cair}
 
-Surface \hbg{} programs use a parenthesis-balanced S-expression grammar optimized for low LLM token count. Before type-checking persistence or execution, the compiler lowers each function into a nameless De Bruijn IR (`.hbgb`) where:
+\subsection{De Bruijn Normalization and \textsc{BLAKE3} Hashing}
+
+Before hashing or binary serialization, the compiler lowers each \hbg{} module into a canonical, nameless binary representation (\texttt{.hbgb}, magic header \texttt{HBG1}):
 \begin{enumerate}
-  \item Lexical binders (parameters, capabilities, \texttt{let}, \texttt{lam}, \texttt{handle}) are replaced by 0-based De Bruijn indices;
-  \item Recursive self-references use canonical \texttt{SelfRef} indices within strongly connected components;
-  \item Unordered rows (effects, HTTP methods, schema fields) are canonically sorted;
-  \item Every artifact is hashed with \textsc{BLAKE3}-256 in \texttt{derive\_key} mode with domain tags \texttt{"habogay.v1.ast"}, \texttt{"habogay.v1.fn"}, \texttt{"habogay.v1.module"}, and \texttt{"habogay.v1.checkpoint"}.
+  \item All lexical value, capability, \texttt{let}, \texttt{lam}, \texttt{fix}, and \texttt{handle} binders are replaced by 0-based De Bruijn indices; self-recursion emits a canonical \texttt{SelfRef(0)} node.
+  \item Unordered collections---effect rows, HTTP method sets, MCP tool allowlists, schema fields, and handler clauses---are deduplicated and canonically sorted.
+  \item Signatures (parameter types, capability constraints, effect rows, return taint) are serialized verbatim alongside the normalized body, while local identifier names are completely erased.
+  \item Every artifact is hashed with \textsc{BLAKE3}-256~\cite{oconnor2020blake3} in keyed \texttt{derive\_key} mode using versioned domain separation tags: \texttt{"habogay.v1.ast"}, \texttt{"habogay.v1.fn"}, \texttt{"habogay.v1.schema"}, \texttt{"habogay.v1.module"}, and \texttt{"habogay.v1.checkpoint"}.
 \end{enumerate}
 
-Because local variable names are erased, $\alpha$-equivalent programs produce identical \textsc{BLAKE3} hashes. When a running agent executes \texttt{(perform HumanApproval request-approval ...)}, the top-level handler captures the active one-shot continuation stack $\mathcal{E}$, lexical environment, capability bindings, and execution trace, seals them with the program's \textsc{BLAKE3} hash, and writes a durable \texttt{checkpoint.json}. Resuming in a fresh process verifies the checkpoint digest, restores the exact attenuated capability set (preventing privilege amplification), injects the human response tagged $\Untrusted$, and resumes $\mathcal{E}$ cleanly.
+Consequently, $\alpha$-equivalent functions produce identical \texttt{.hbgb} byte streams and identical \texttt{hbg1:<hex>} digests, whereas altering a single capability bound (e.g., changing \texttt{host} or \texttt{clearance}), effect label, or taint annotation deterministically changes the hash.
+
+\subsection{CEK Durable Execution and Tamper-Evident Checkpoints}
+
+The reference interpreter (\texttt{crates/hbg/src/eval.rs}) implements a serializable CEK-style continuation machine whose evaluation stack \texttt{Vec<Frame>} contains explicit frames for \texttt{let}, \texttt{if}, \texttt{binop}, \texttt{record}, \texttt{sanitize}, \texttt{perform}, \texttt{handle}, and \texttt{resume}.
+When an unhandled \texttt{HumanApproval} effect (\texttt{request-approval} or \texttt{request-cap-grant}) reaches the top-level runtime:
+\begin{enumerate}
+  \item The machine captures the remaining frame stack, lexical environment, active capability map, remaining \texttt{LlmCap}/\texttt{BreakGlassCap} budgets, execution trace, and \texttt{program\_hash} into a \texttt{CheckpointPayload}.
+  \item It computes $\mathit{checkpoint\_hash} = \textsc{BLAKE3}_{\mathrm{ckpt}}(\text{canonical JSON}(\mathit{payload}))$ and returns a suspended outcome.
+  \item On \texttt{hbg resume}, the kernel recomputes the \textsc{BLAKE3} digest before trusting any deserialized frame or capability (rejecting any DB or disk modification with \texttt{E\_CHECKPOINT\_INTEGRITY}), checks \texttt{continuation.used == false} (blocking replay attacks with \texttt{E\_CONTINUATION\_AFFINE\_VIOLATION}), marks the checkpoint consumed, and either injects the human payload tagged $\Untrusted$ or mints the exact approved JIT capability.
+\end{enumerate}
+
+\subsection{Bidirectional NDJSON Bridge and Stateless BunJS Stores}
+
+To embed cleanly in multi-replica BunJS servers, \texttt{hbg run --host-bridge} streams newline-delimited JSON (\texttt{effect\_request} / \texttt{effect\_response}) over stdio via \texttt{Bun.spawn}. Every response returned by a BunJS \texttt{mcp} or \texttt{infer} callback is schema-validated and \emph{unconditionally re-tagged $\Untrusted$} inside Rust. Furthermore, \texttt{@habogay/bun} exposes a 3-method \texttt{CheckpointStore} interface (\texttt{save}, \texttt{load}, \texttt{markStatus}) with built-in \texttt{InMemoryCheckpointStore} and \texttt{SqliteCheckpointStore} (\texttt{bun:sqlite}), allowing stateless Kubernetes/BunJS pods to suspend on one replica and resume on another after owner sign-off.
+
+\section{Evaluation}
+\label{sec:eval}
+
+We evaluate \hbg{} across four dimensions: (1)~formal verification completeness in Lean~4, (2)~deterministic rejection on a 20-attack security benchmark, (3)~release-build latency and checkpoint overhead in Rust and BunJS, and (4)~token efficiency relative to Python+LangGraph. All benchmarks are reproducible via \texttt{bun run benchmarks/run\_benchmarks.ts} (\texttt{benchmarks/results.json}) on Linux x86\_64 (Ubuntu~24.04, Rust~1.100.0 \texttt{--release}, Lean~4.36.0, Bun~1.2.14).
+
+\subsection{Formal Verification Metrics (Lean~4)}
+
+Table~\ref{tab:lean-audit} summarizes our standalone Lean~4 mechanization (\texttt{paper/proofs/Hbg/}). Building with \texttt{lake build} succeeds in under 10\,s with 0 warnings and 0 errors, zero external dependencies (no Mathlib), and 0 occurrences of \texttt{sorry}, \texttt{admit}, or custom \texttt{axiom}.
+
+\begin{table*}[t]
+\centering
+\caption{Lean~4 mechanization metrics and \texttt{\#print axioms} audit (\texttt{paper/proofs/Hbg/}, 1,484 LOC total, 0 \texttt{sorry}/\texttt{admit}/custom \texttt{axiom}).}
+\label{tab:lean-audit}
+\footnotesize
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Module / Theorem} & \textbf{LOC / Scope} & \textbf{Verified Axioms (\texttt{\#print axioms})} \\
+\midrule
+\texttt{Hbg/Syntax.lean} & 299 LOC (lattices, $\caple$, $\sqsubseteq_{\mathrm{clr}}$, De Bruijn) & Standard Lean~4 core \\
+\texttt{Hbg/Semantics.lean} & 158 LOC (\texttt{Step}, \texttt{StarStep}, \texttt{TraceEvent}) & Standard Lean~4 core \\
+\texttt{Hbg/TypeSystem.lean} & 120 LOC (\texttt{HasTypePC}, \texttt{Authorized}) & Standard Lean~4 core \\
+\texttt{Hbg/Theorems.lean} & 907 LOC (preservation + all security theorems) & Standard Lean~4 core \\
+\midrule
+\texttt{Hbg.capability\_safety} & Single-step (all effects incl.\ MCP \& BreakGlass) & \texttt{propext, Quot.sound} \\
+\texttt{Hbg.taint\_non\_interference} & \texttt{fsWrite}, \texttt{netPost}, \texttt{breakGlass} & \texttt{propext} \\
+\texttt{Hbg.implicit\_flow\_sink\_protection} & $pc = \Untrusted \Rightarrow \neg\mathsf{IsSensitiveSink}$ & \texttt{propext} \\
+\texttt{Hbg.type\_preservation\_pc} & Type, taint, and $pc$ preservation & \texttt{propext, Classical.choice, Quot.sound} \\
+\texttt{Hbg.star\_capability\_safety} & Multi-step \texttt{StarStep} capability safety & \texttt{propext, Classical.choice, Quot.sound} \\
+\texttt{Hbg.star\_taint\_non\_interference} & Multi-step \texttt{StarStep} taint non-interference & \texttt{propext, Classical.choice, Quot.sound} \\
+\texttt{Hbg.star\_implicit\_flow\_sink\_protection} & Multi-step \texttt{StarStep} implicit-flow protection & \texttt{propext, Classical.choice, Quot.sound} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Security Rejection Benchmark}
+
+We constructed a 20-case adversarial benchmark spanning four threat classes: (A)~direct prompt-injection taint flows into \texttt{fs-write}, \texttt{net-post}, \texttt{break-glass}, and \texttt{request-cap-grant}; (B)~implicit-flow exfiltration branching on unsanitized \texttt{Net}, \texttt{Infer}, and \texttt{Mcp} data; (C)~OCap scope, attenuation, path-traversal, unauthorized Atlas MCP tool, cross-department clearance escalation, and malicious LLM self-granted capabilities defeated by \texttt{injectCapabilities()}; and (D)~checkpoint tampering, one-shot replay, double-resumed effect handlers, owner JIT denial, and break-glass budget exhaustion. As shown in Table~\ref{tab:security}, \hbg{} deterministically blocks \textbf{20 / 20 (100.0\%)} attacks with exact diagnostic error codes (15 statically at check time, 5 dynamically at runtime boundaries).
+
+\begin{table}[t]
+\centering
+\caption{Security benchmark results across 20 adversarial test cases (\texttt{benchmarks/results.json}).}
+\label{tab:security}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccl@{}}
+\toprule
+\textbf{Attack Category} & \textbf{Stage} & \textbf{Blocked} & \textbf{Representative Codes} \\
+\midrule
+A. Direct Taint / Injection & Static & 5 / 5 & \texttt{E\_TAINT\_SINK\_VIOLATION} \\
+B. Implicit-Flow Leaks & Static & 3 / 3 & \texttt{E\_TAINT\_IMPLICIT\_FLOW} \\
+C. OCap / MCP / Clearance / IAM & Static & 7 / 7 & \texttt{E\_CAP\_SCOPE/ATTENUATION} \\
+D. Durable / Affine / Budget & Runtime & 5 / 5 & \texttt{E\_CHECKPOINT\_INTEGRITY}, \\
+ & & & \texttt{E\_CONTINUATION\_AFFINE}, \\
+ & & & \texttt{E\_CAP\_GRANT\_DENIED} \\
+\midrule
+\textbf{Total} & & \textbf{20 / 20 (100\%)} & \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Latency, Checkpoint Size, and Token Efficiency}
+
+Table~\ref{tab:perf} reports release-build execution latencies invoked from BunJS via \texttt{@habogay/bun} ($N=30$ runs after warmup for single operations; $N=15$ for full suspend+resume cycles). Static verification and \textsc{BLAKE3} content hashing complete in \textbf{3.1--3.3\,ms} median (including OS process spawn), negligible compared to LLM inference latency (500--5,000\,ms). A full stateless durable suspend-and-resume cycle backed by \texttt{bun:sqlite} completes in \textbf{10.98\,ms} median (only 0.10\,ms above in-memory storage), with compact 10.1--11.7\,KB JSON checkpoints.
+
+\begin{table}[t]
+\centering
+\caption{End-to-end latency from BunJS (\texttt{target/release/hbg}) and checkpoint sizes.}
+\label{tab:perf}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Operation} & \textbf{Median} & \textbf{p95} & \textbf{Size / Notes} \\
+\midrule
+\texttt{hbg check} (\texttt{01\_safe\_agent}) & 3.30\,ms & 5.28\,ms & Static pass \\
+\texttt{hbg check} (\texttt{05\_enterprise\_atlas}) & 3.13\,ms & 4.96\,ms & MCP + JIT Cap \\
+\texttt{hbg hash} (\texttt{05\_enterprise\_atlas}) & 3.23\,ms & 6.95\,ms & De Bruijn + BLAKE3 \\
+\texttt{hbg run --host-bridge} (\texttt{01}) & 3.68\,ms & 4.35\,ms & Full agent trace \\
+\texttt{hbg run --host-bridge} (\texttt{06\_bg}) & 3.75\,ms & 7.94\,ms & BreakGlass audit \\
+Durable cycle (\texttt{InMemoryStore}) & 10.88\,ms & 12.64\,ms & 11,744\,B ckpt \\
+Durable cycle (\texttt{SqliteStore}) & 10.98\,ms & 14.57\,ms & 11,744\,B ckpt \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Finally, comparing our enterprise workflow (Figure~\ref{fig:enterprise-example}) against an equivalent Python+LangGraph workflow implementing the same Pydantic schema, manual MCP allowlist check, text sanitization, and SQLite interrupt/resume checkpointer shows that \hbg{} requires \textbf{25 lines / 322 tokens} versus \textbf{67 lines / 623 tokens} for Python+LangGraph---a \textbf{48.3\% token reduction} and \textbf{62.7\% line reduction} while providing static guarantees Python cannot enforce.
+
+\subsection{Production Deployment Experience}
+
+In integrating \hbg{} into a live BunJS enterprise workflow and authorization service, three practical lessons shaped the final v1.1 design:
+\begin{enumerate}
+  \item \textbf{TypeScript Ergonomics Without Leaving the Host Stack:} Application engineers strongly preferred authoring workflows through a fluent TypeScript \texttt{WorkflowBuilder} that compiles to \texttt{.hbg} rather than writing raw S-expressions by hand, while keeping S-expressions as the verifiable canonical IR for LLM-generated plans and cryptographic hashing.
+  \item \textbf{Authoritative IAM Capability Injection:} When an LLM generates workflow plans, the host backend must unconditionally overwrite \texttt{(caps ...)} and \texttt{(eff ...)} from verified corporate IAM/JWT claims (\texttt{injectCapabilities}) before running \texttt{hbg check}.
+  \item \textbf{Stateless DB Checkpoints Over Local Files:} Persisting \textsc{BLAKE3}-sealed checkpoints in a pluggable SQL/memory \texttt{CheckpointStore} enabled horizontal scaling across BunJS replicas while preserving end-to-end tamper resistance inside Rust.
+\end{enumerate}
+
+\section{Threats to Validity and Limitations}
+\label{sec:limitations}
+
+\paragraph{Trusted Computing Base (TCB).}
+Our security theorems assume soundness of the Rust verifier/runtime, the registered deterministic \texttt{Sanitizer} policies, and the host backend's IAM capability injection layer. Overly permissive custom sanitizers can weaken integrity guarantees; accordingly, \hbg{} restricts sanitizers to a small, explicitly audited registry and logs every invocation.
+
+\paragraph{Mechanization Scope vs.\ Prototype.}
+The Lean~4 mechanization covers $\lhbg$'s core De Bruijn expressions, explicit and implicit taint ($pc$), all five effectful capability domains including \texttt{McpCap} clearance and \texttt{BreakGlassCap}, and multi-step \texttt{StarStep} traces. Formalizing higher-order closures, polymorphic effect rows, and full checkpoint serialization/deserialization soundness in Lean~4 remains valuable future work.
+
+\paragraph{Covert Channels and Latency.}
+Like most language-based integrity IFC systems, \hbg{} does not prevent timing or termination covert channels. Additionally, invoking \texttt{hbg} via \texttt{Bun.spawn} incurs $\sim$3\,ms process-creation overhead per call; for sub-millisecond high-QPS authorization checks, compiling \texttt{crates/hbg} as a \texttt{cdylib} for \texttt{bun:ffi} or WebAssembly is straightforward future engineering.
 
 \section{Related Work}
 \label{sec:related}
 
-\paragraph{Object Capabilities.}
-E~\cite{miller2006}, Wyvern~\cite{melicher2017}, and Pony use object capabilities to eliminate ambient authority. \hbg{} extends capability-based design with static domain-specific attenuation preorders ($\caple$) over network hosts/methods, filesystem directory prefixes/modes, and LLM token budgets, tightly integrated with algebraic effects.
+\paragraph{Prompt-Injection Defenses for AI Agents.}
+Greshake et al.~\cite{greshake2023} demonstrated indirect prompt injection against LLM-integrated applications, and AgentDojo~\cite{debenedetti2024agentdojo} established dynamic benchmarks for agent security. Most closely related is CaMeL~\cite{debenedetti2025camel}, which separates control and data flows using a capability-restricted Python subset and dual LLMs. \hbg{} advances this direction by unifying static OCap attenuation, organizational MCP clearance, explicit+implicit taint non-interference, algebraic effects, and \textsc{BLAKE3}-pinned durable execution inside a formally verified core calculus with mechanized Lean~4 proofs~\cite{moura2021lean4}. LMQL~\cite{beurer2023lmql} explores constrained decoding for LLM queries but does not address OCap authorization, IFC taint, or durable continuations.
 
-\paragraph{Information-Flow Control (IFC).}
-Jif~\cite{myers1999}, FlowCaml~\cite{pottier2003}, and LIO~\cite{stefan2011} enforce lattice-based confidentiality and integrity with explicit declassification. \hbg{} specializes IFC to the AI-agent integrity threat model: external network reads and neuro-symbolic \texttt{Infer<T>} outputs are mandatory $\Untrusted$ sources, sensitive I/O sinks require $\Trusted$ data and $\Trusted$ control-flow ($pc$), and declassification is centralized in audited deterministic \texttt{Sanitizer} policies.
+\paragraph{Object Capabilities and Information-Flow Control.}
+E~\cite{miller2006} and Wyvern~\cite{melicher2017} pioneer capability-safe languages eliminating ambient authority and Confused Deputy vulnerabilities~\cite{hardy1988confused}. Jif~\cite{myers1999}, FlowCaml~\cite{pottier2003}, and LIO~\cite{stefan2011} formalize lattice-based IFC and explicit declassification. \hbg{} adapts these foundations to AI-agent governance with domain-specific attenuation preorders (hosts, paths, token budgets, MCP tools/clearance, break-glass scopes) and centralized audited sanitizers.
 
-\paragraph{Algebraic Effects and Content-Addressed Code.}
-Koka~\cite{leijen2017}, Eff~\cite{bauer2015}, and OCaml~5~\cite{sivaramakrishnan2021} establish algebraic effects and one-shot delimited continuations as practical control-flow primitives. Unison~\cite{chiusano2020} demonstrates content-addressed AST storage by hash. \hbg{} combines both: effect rows, OCap bounds, and taint signatures are hashed directly into each function's \textsc{BLAKE3} identity, enabling durable cross-process continuation resumption without external workflow DAG frameworks.
-
-\section{Evaluation Plan}
-\label{sec:eval}
-
-We structure evaluation of the \hbg{} reference prototype around four empirical and formal criteria:
-\begin{enumerate}
-  \item \textbf{Formal Soundness (Lean~4 Mechanization):} Complete machine-checked verification of $\lhbg$ in Lean~4 v4.36.0 (\texttt{paper/proofs/Hbg/\{Syntax,Semantics,TypeSystem,Theorems\}.lean}) with zero \texttt{sorry}, zero \texttt{admit}, and zero custom \texttt{axiom} declarations. Auditing via \texttt{\#print axioms} confirms \texttt{Hbg.capability\_safety} depends only on \texttt{[propext, Quot.sound]}, \texttt{Hbg.taint\_non\_interference} depends only on \texttt{[propext]}, and \texttt{Hbg.star\_capability\_safety} / \texttt{Hbg.star\_taint\_non\_interference} depend only on standard Lean kernel axioms.
-  \item \textbf{Static Security Rejection Rate:} Automated verification on canonical attack suites---direct prompt injection into \texttt{fs-write}/\texttt{net-post}, implicit-flow exfiltration via untrusted branches, unauthorized network host access, HTTP method escalation, path-traversal attenuation, and missing capabilities---confirming 100\% static rejection with exact diagnostic error codes.
-  \item \textbf{Alpha-Equivalence \& Content Addressing:} Differential hashing tests verifying identical \textsc{BLAKE3} digests across arbitrary local variable and capability renamings, and distinct digests under any semantic, capability, effect, or taint change.
-  \item \textbf{Durable Checkpoint/Resume Fidelity:} End-to-end multi-process tests executing \texttt{hbg run} to suspension on \texttt{HumanApproval}, terminating the process, verifying tamper rejection on modified checkpoints, and completing execution in a new process via \texttt{hbg resume}.
-\end{enumerate}
+\paragraph{Algebraic Effects and Content-Addressed Languages.}
+Koka~\cite{leijen2017}, Eff~\cite{bauer2015}, and OCaml~5~\cite{sivaramakrishnan2021} demonstrate practical typed algebraic effects and one-shot delimited continuations. Unison~\cite{chiusano2020} pioneers content-addressed AST storage by cryptographic hash. \hbg{} combines content-addressed De Bruijn IR with one-shot continuations and capability/taint signatures to deliver tamper-evident, cross-process durable execution for human-in-the-loop agent workflows.
 
 \section{Conclusion}
 \label{sec:conclusion}
 
-Securing autonomous AI agents requires moving least privilege, taint integrity, neuro-symbolic schema contracts, and durable execution out of ad-hoc runtime wrappers and into the language's core static semantics. \hbg{} demonstrates that algebraic effects, fine-grained attenuable object capabilities, static information-flow taint, and \textsc{BLAKE3} content-addressed IR compose cleanly into a compact, formally verified substrate suitable for both machine synthesis and high-assurance execution.
+Securing enterprise AI agents requires elevating least privilege, information-flow integrity, neuro-symbolic schema contracts, audited break-glass exceptions, and durable human approvals from ad-hoc runtime wrappers into the language's static type-and-effect system. \hbg{} demonstrates that object capabilities, two-point taint tracking with implicit-flow $pc$ protection, algebraic effects, and \textsc{BLAKE3} content-addressed IR compose into a compact, formally verified kernel (1,484 lines of zero-\texttt{sorry} Lean~4) that embeds cleanly into production BunJS services with $\sim$3\,ms verification latency, 100\% deterministic rejection across 20 adversarial scenarios, and 48.3\% lower token overhead than Python+LangGraph.
 
-\begin{thebibliography}{9}
-\bibitem{miller2006} M.~S. Miller. \emph{Robust Composition: Towards a Unified Approach to Access Control and Concurrency Control}. PhD thesis, Johns Hopkins University, 2006.
-\bibitem{melicher2017} D.~Melicher et al. A capability-based module system for authority control. \emph{ECOOP}, 2017.
-\bibitem{myers1999} A.~C. Myers. JFlow: Practical mostly-static information flow control. \emph{POPL}, 1999.
-\bibitem{pottier2003} F.~Pottier and V.~Simonet. Information flow inference for ML. \emph{ACM TOPLAS}, 25(1), 2003.
-\bibitem{stefan2011} D.~Stefan et al. Flexible dynamic information flow control in Haskell. \emph{Haskell Symposium}, 2011.
-\bibitem{leijen2017} D.~Leijen. Type directed compilation of row-typed algebraic effects. \emph{POPL}, 2017.
-\bibitem{bauer2015} A.~Bauer and M.~Pretnar. Programming with algebraic effects and handlers. \emph{JLAMP}, 84(1), 2015.
-\bibitem{sivaramakrishnan2021} K.~C. Sivaramakrishnan et al. Retrofitting effect handlers onto OCaml. \emph{PLDI}, 2021.
-\bibitem{chiusano2020} P.~Chiusano, R.~Bjarnason, and A.~Chiusano. Unison: A content-addressed functional programming language. 2020.
-\end{thebibliography}
+\bibliographystyle{plain}
+\bibliography{references}
 
 \end{document}

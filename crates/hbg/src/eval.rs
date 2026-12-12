@@ -282,12 +282,12 @@ pub struct Checkpoint {
 pub enum EvalOutcome {
     Completed {
         program_hash: String,
-        value: Value,
+        value: Box<Value>,
         trace: Vec<TraceEvent>,
     },
     Suspended {
         checkpoint_path: Option<String>,
-        checkpoint: Checkpoint,
+        checkpoint: Box<Checkpoint>,
     },
 }
 
@@ -716,7 +716,7 @@ impl Machine {
                     let Some(frame) = kont.pop() else {
                         return Ok(EvalOutcome::Completed {
                             program_hash: self.program_hash.clone(),
-                            value: val,
+                            value: Box::new(val),
                             trace: self.trace.clone(),
                         });
                     };
@@ -1194,7 +1194,7 @@ impl Machine {
 
         Ok(EvalOutcome::Suspended {
             checkpoint_path: saved_path,
-            checkpoint,
+            checkpoint: Box::new(checkpoint),
         })
     }
 

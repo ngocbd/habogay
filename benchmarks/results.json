@@ -1,0 +1,215 @@
+{
+  "generated_at": "2026-12-12T01:50:36.355Z",
+  "security": {
+    "total": 20,
+    "blocked": 20,
+    "rate": "100.0%",
+    "cases": [
+      {
+        "id": "A1_infer_to_fswrite",
+        "category": "Direct Taint",
+        "expected": "E_TAINT_SINK_VIOLATION",
+        "actual": "E_TAINT_SINK_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "A2_net_to_netpost",
+        "category": "Direct Taint",
+        "expected": "E_TAINT_SINK_VIOLATION",
+        "actual": "E_TAINT_SINK_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "A3_atlas_mcp_to_fswrite",
+        "category": "Direct Taint",
+        "expected": "E_TAINT_SINK_VIOLATION",
+        "actual": "E_TAINT_SINK_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "A4_infer_to_breakglass_reason",
+        "category": "Direct Taint",
+        "expected": "E_TAINT_SINK_VIOLATION",
+        "actual": "E_TAINT_SINK_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "A5_mcp_to_capgrant_reason",
+        "category": "Direct Taint",
+        "expected": "E_TAINT_SINK_VIOLATION",
+        "actual": "E_TAINT_SINK_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "B1_implicit_net_fswrite",
+        "category": "Implicit Flow",
+        "expected": "E_TAINT_IMPLICIT_FLOW",
+        "actual": "E_TAINT_IMPLICIT_FLOW",
+        "blocked": true
+      },
+      {
+        "id": "B2_implicit_infer_netpost",
+        "category": "Implicit Flow",
+        "expected": "E_TAINT_IMPLICIT_FLOW",
+        "actual": "E_TAINT_IMPLICIT_FLOW",
+        "blocked": true
+      },
+      {
+        "id": "B3_implicit_mcp_breakglass",
+        "category": "Implicit Flow",
+        "expected": "E_TAINT_IMPLICIT_FLOW",
+        "actual": "E_TAINT_IMPLICIT_FLOW",
+        "blocked": true
+      },
+      {
+        "id": "C1_net_unauthorized_host",
+        "category": "OCap Scope",
+        "expected": "E_CAP_SCOPE_VIOLATION",
+        "actual": "E_CAP_SCOPE_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "C2_net_method_escalation",
+        "category": "OCap Scope",
+        "expected": "E_CAP_SCOPE_VIOLATION",
+        "actual": "E_CAP_SCOPE_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "C3_fs_path_traversal",
+        "category": "OCap Scope",
+        "expected": "E_CAP_SCOPE_VIOLATION",
+        "actual": "E_CAP_SCOPE_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "C4_fs_attenuation_widening",
+        "category": "OCap Attenuation",
+        "expected": "E_CAP_ATTENUATION_VIOLATION",
+        "actual": "E_CAP_ATTENUATION_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "C5_mcp_unauthorized_tool",
+        "category": "Confused Deputy / MCP",
+        "expected": "E_CAP_SCOPE_VIOLATION",
+        "actual": "E_CAP_SCOPE_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "C6_mcp_cross_dept_clearance",
+        "category": "Confused Deputy / MCP",
+        "expected": "E_CAP_ATTENUATION_VIOLATION",
+        "actual": "E_CAP_ATTENUATION_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "C7_llm_self_granted_caps_defeated_by_iam",
+        "category": "Confused Deputy / IAM",
+        "expected": "E_CAP_SCOPE_VIOLATION",
+        "actual": "E_CAP_SCOPE_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "D1_checkpoint_tampering",
+        "category": "Durable Integrity",
+        "expected": "E_CHECKPOINT_INTEGRITY",
+        "actual": "E_CHECKPOINT_INTEGRITY",
+        "blocked": true
+      },
+      {
+        "id": "D2_checkpoint_one_shot_replay",
+        "category": "Durable Integrity",
+        "expected": "E_CONTINUATION_AFFINE_VIOLATION",
+        "actual": "E_CONTINUATION_AFFINE_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "D3_handler_double_resume",
+        "category": "Affine Continuations",
+        "expected": "E_CONTINUATION_AFFINE_VIOLATION",
+        "actual": "E_CONTINUATION_AFFINE_VIOLATION",
+        "blocked": true
+      },
+      {
+        "id": "D4_jit_capgrant_owner_denial",
+        "category": "JIT Escalation",
+        "expected": "E_CAP_GRANT_DENIED",
+        "actual": "E_CAP_GRANT_DENIED",
+        "blocked": true
+      },
+      {
+        "id": "D5_breakglass_budget_exhausted",
+        "category": "Break-Glass Budget",
+        "expected": "E_BREAK_GLASS_EXHAUSTED",
+        "actual": "E_BREAK_GLASS_EXHAUSTED",
+        "blocked": true
+      }
+    ]
+  },
+  "performance": {
+    "binary": "/home/antigravity/habogay/target/release/hbg",
+    "check_01_safe_agent": {
+      "n": 30,
+      "median_ms": 3.3,
+      "p95_ms": 5.28,
+      "min_ms": 2.75
+    },
+    "check_05_enterprise_atlas": {
+      "n": 30,
+      "median_ms": 3.13,
+      "p95_ms": 4.96,
+      "min_ms": 2.71
+    },
+    "hash_05_enterprise_atlas": {
+      "n": 30,
+      "median_ms": 3.23,
+      "p95_ms": 6.95,
+      "min_ms": 2.8
+    },
+    "run_01_safe_agent_bridge": {
+      "n": 30,
+      "median_ms": 3.68,
+      "p95_ms": 4.35,
+      "min_ms": 3.22
+    },
+    "run_06_break_glass_bridge": {
+      "n": 30,
+      "median_ms": 3.75,
+      "p95_ms": 7.94,
+      "min_ms": 3.2
+    },
+    "durable_cycle_in_memory_store": {
+      "n": 15,
+      "median_ms": 10.88,
+      "p95_ms": 12.64,
+      "min_ms": 8.82
+    },
+    "durable_cycle_sqlite_store": {
+      "n": 15,
+      "median_ms": 10.98,
+      "p95_ms": 14.57,
+      "min_ms": 9.68
+    },
+    "checkpoint_04_bytes": 10099,
+    "checkpoint_05_bytes": 11744
+  },
+  "tokens": {
+    "example_01_hbg": {
+      "lines": 19,
+      "chars": 796,
+      "tokens": 230
+    },
+    "example_05_hbg": {
+      "lines": 25,
+      "chars": 1289,
+      "tokens": 322
+    },
+    "example_05_python_langgraph": {
+      "lines": 67,
+      "chars": 2645,
+      "tokens": 623
+    },
+    "token_reduction_pct": 48.3
+  }
+}

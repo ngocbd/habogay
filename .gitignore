@@ -7,7 +7,7 @@ Cargo.lock
 paper/proofs/.lake/
 paper/proofs/lake-manifest.json
 
-# LaTeX
+# LaTeX intermediates
 paper/*.aux
 paper/*.log
 paper/*.out
@@ -17,6 +17,7 @@ paper/*.blg
 paper/*.fls
 paper/*.fdb_latexmk
 paper/*.synctex.gz
+paper/main.pdf
 
 # Runtime artifacts
 *.hbgb

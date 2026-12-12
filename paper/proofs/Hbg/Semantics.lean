@@ -4,13 +4,22 @@ namespace Hbg
 
 /-- Observable audit trace events emitted by small-step transitions. -/
 inductive TraceEvent where
-  | none     : TraceEvent
-  | net      (host : String) : TraceEvent
-  | netPost  (host : String) (taint : Taint) : TraceEvent
-  | fsWrite  (dir : String) (taint : Taint) : TraceEvent
-  | infer    (tokens : Nat) : TraceEvent
-  | sanitize (policy : String) : TraceEvent
+  | none       : TraceEvent
+  | net        (host : String) : TraceEvent
+  | netPost    (host : String) (taint : Taint) : TraceEvent
+  | fsWrite    (dir : String) (taint : Taint) : TraceEvent
+  | infer      (tokens : Nat) : TraceEvent
+  | sanitize   (policy : String) : TraceEvent
+  | mcpCall    (server : String) (tool : String) (clearance : String) : TraceEvent
+  | breakGlass (scope : String) (reasonTaint : Taint) : TraceEvent
   deriving DecidableEq, Repr
+
+/-- Predicate identifying sensitive sink events that require `pc = Trusted`. -/
+def TraceEvent.isSensitiveSink : TraceEvent → Prop
+  | fsWrite _ _    => True
+  | netPost _ _    => True
+  | breakGlass _ _ => True
+  | _              => False
 
 /-- Runtime capability environment holding active attenuated tokens. -/
 abbrev CapEnv := List CapScope
@@ -20,6 +29,7 @@ structure State where
   caps     : CapEnv
   netReply : String := "external-payload"
   llmReply : String := "llm-generated-payload"
+  mcpReply : String := "atlas-policy-reply"
   deriving Repr
 
 /--
@@ -117,6 +127,24 @@ inductive Step : State → Expr → TraceEvent → State → Expr → Prop where
       tok ≤ maxTok →
       Step s (.infer capIdx tok (.litStr prStr τpr) (.litStr inpStr τin))
         (.infer tok) s (.litStr s.llmReply Taint.Untrusted)
+  | mcpCallStep {s s' capIdx sv tl cl pay pay' ev} :
+      Step s pay ev s' pay' →
+      Step s (.mcpCall capIdx sv tl cl pay) ev s' (.mcpCall capIdx sv tl cl pay')
+  | mcpCallExec {s capIdx sv tools cl0 tl cl payStr τp} :
+      s.caps[capIdx]? = some (.mcp sv tools cl0) →
+      tl ∈ tools →
+      clearanceLe cl cl0 →
+      Step s (.mcpCall capIdx sv tl cl (.litStr payStr τp)) (.mcpCall sv tl cl) s
+        (.litStr s.mcpReply Taint.Untrusted)
+  | breakGlassStep {s s' capIdx sc rsn rsn' ev} :
+      Step s rsn ev s' rsn' →
+      Step s (.breakGlass capIdx sc rsn) ev s' (.breakGlass capIdx sc rsn')
+  | breakGlassExec {s capIdx sc0 ac maxU sc rsnStr τr} :
+      s.caps[capIdx]? = some (.breakGlass sc0 ac maxU) →
+      scopeMatch sc sc0 →
+      0 < maxU →
+      Step s (.breakGlass capIdx sc (.litStr rsnStr τr)) (.breakGlass sc τr) s
+        (.litBool true Taint.Trusted)
 
 /-- Multi-step reflexive-transitive closure collecting all trace events. -/
 inductive StarStep : State → Expr → List TraceEvent → State → Expr → Prop where

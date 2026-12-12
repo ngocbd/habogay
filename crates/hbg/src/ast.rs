@@ -186,12 +186,12 @@ impl FsMode {
     }
 
     pub fn is_subset_of(self, parent: FsMode) -> bool {
-        match (self, parent) {
-            (_, FsMode::ReadWrite) => true,
-            (FsMode::Read, FsMode::Read) => true,
-            (FsMode::Write, FsMode::Write) => true,
-            _ => false,
-        }
+        matches!(
+            (self, parent),
+            (_, FsMode::ReadWrite)
+                | (FsMode::Read, FsMode::Read)
+                | (FsMode::Write, FsMode::Write)
+        )
     }
 
     pub fn as_str(self) -> &'static str {
