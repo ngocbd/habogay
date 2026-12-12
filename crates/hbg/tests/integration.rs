@@ -571,3 +571,374 @@ fn test_example_06_enterprise_break_glass_and_mcp_security_boundaries() {
     let err = run_module(&m3, None).unwrap_err();
     assert_eq!(err.code, "E_BREAK_GLASS_EXHAUSTED");
 }
+
+#[test]
+fn test_example_07_linux_cli_tool_and_standalone_binary() {
+    let path = example_path("07_linux_cli_tool.hbg");
+    let report1 = Path::new("/tmp/hbg_cli_reports/prod_node_01.txt");
+    let report2 = Path::new("/tmp/hbg_cli_reports/standalone_99.txt");
+    let bin_path = Path::new("/tmp/hbg_test_sysinfo_bin");
+    let _ = fs::remove_file(report1);
+    let _ = fs::remove_file(report2);
+    let _ = fs::remove_file(bin_path);
+
+    // 1. `hbg check` resolves (import "lib/format.hbg") and verifies
+    let check_out = Command::new(hbg_bin())
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .expect("hbg check example 07");
+    assert!(
+        check_out.status.success(),
+        "07_linux_cli_tool.hbg must pass check: {}",
+        String::from_utf8_lossy(&check_out.stdout)
+    );
+
+    // 2. `hbg run --live --quiet-outcome ... -- prod_node_01`
+    let run_out = Command::new(hbg_bin())
+        .args([
+            "run",
+            "--live",
+            "--quiet-outcome",
+            path.to_str().unwrap(),
+            "--",
+            "prod_node_01",
+        ])
+        .output()
+        .expect("hbg run example 07");
+    assert!(
+        run_out.status.success(),
+        "07_linux_cli_tool.hbg must run cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(stdout.contains("Habogay Linux SysInfo"));
+    assert!(stdout.contains("node: prod_node_01"));
+    assert!(stdout.contains("kernel: Linux"));
+    assert!(report1.exists(), "CLI report must be written to /tmp/hbg_cli_reports/prod_node_01.txt");
+
+    // 3. `hbg build` compiles to a standalone Linux ELF executable!
+    let build_out = Command::new(hbg_bin())
+        .args([
+            "build",
+            path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("hbg build example 07");
+    assert!(
+        build_out.status.success(),
+        "hbg build must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_json: serde_json::Value = serde_json::from_slice(&build_out.stdout).unwrap();
+    assert_eq!(build_json["ok"], true);
+    assert!(bin_path.exists());
+
+    // 4. Execute the compiled standalone Linux binary directly!
+    let exec_out = Command::new(bin_path)
+        .arg("standalone_99")
+        .output()
+        .expect("run standalone habogay binary");
+    assert!(
+        exec_out.status.success(),
+        "Standalone binary must execute cleanly: stderr={}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let exec_stdout = String::from_utf8_lossy(&exec_out.stdout);
+    assert!(exec_stdout.contains("node: standalone_99"));
+    assert!(exec_stdout.contains("kernel: Linux"));
+    assert!(report2.exists());
+
+    // 5. Tampering with the standalone binary's embedded payload MUST fail BLAKE3 verification!
+    let mut tampered = fs::read(bin_path).unwrap();
+    let tamper_idx = tampered.len() - 60;
+    tampered[tamper_idx] ^= 0xFF;
+    let tampered_bin = Path::new("/tmp/hbg_test_sysinfo_tampered");
+    fs::write(tampered_bin, &tampered).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tampered_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let tamper_out = Command::new(tampered_bin)
+        .arg("standalone_99")
+        .output()
+        .expect("run tampered binary");
+    assert!(
+        !tamper_out.status.success(),
+        "Tampered standalone executable MUST fail BLAKE3 verification"
+    );
+    assert!(
+        String::from_utf8_lossy(&tamper_out.stderr).contains("BLAKE3"),
+        "Expected BLAKE3 error on stderr"
+    );
+
+    let _ = fs::remove_file(bin_path);
+    let _ = fs::remove_file(tampered_bin);
+    let _ = fs::remove_file(report1);
+    let _ = fs::remove_file(report2);
+}
+
+#[test]
+fn test_example_08_linux_http_sqlite_backend_end_to_end() {
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    let path = example_path("08_linux_http_backend.hbg");
+    let db_path = Path::new("/tmp/hbg_tasks.db");
+    let _ = fs::remove_file(db_path);
+
+    // 1. Static verification passes
+    let check_out = Command::new(hbg_bin())
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .expect("hbg check example 08");
+    assert!(
+        check_out.status.success(),
+        "08_linux_http_backend.hbg must pass check: {}",
+        String::from_utf8_lossy(&check_out.stdout)
+    );
+
+    // 2. Pick a free local port and spawn `hbg serve --max-requests 5`
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let bind_addr = format!("127.0.0.1:{port}");
+    let base_url = format!("http://{bind_addr}");
+
+    let mut child = Command::new(hbg_bin())
+        .args([
+            "serve",
+            path.to_str().unwrap(),
+            "--bind",
+            &bind_addr,
+            "--max-requests",
+            "5",
+        ])
+        .spawn()
+        .expect("spawn hbg serve");
+
+    // Wait briefly for server socket to bind and send Request 1 (GET /health)
+    let mut ready = false;
+    for _ in 0..40 {
+        if let Ok(resp) = ureq::get(&format!("{base_url}/health")).call() {
+            assert_eq!(resp.status(), 200);
+            let body = resp.into_string().unwrap();
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["status"], "ok");
+            assert_eq!(json["service"], "habogay-task-api");
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "Habogay HTTP server failed to become ready on {bind_addr}");
+
+    // Request 2: POST /api/tasks/create (normal task)
+    let r2 = ureq::post(&format!("{base_url}/api/tasks/create"))
+        .set("Content-Type", "application/json")
+        .send_string(r#"{"title":"Ship Habogay v2.0","owner":"ngocbd"}"#)
+        .expect("POST /api/tasks/create");
+    assert_eq!(r2.status(), 201);
+    let r2_json: serde_json::Value = serde_json::from_str(&r2.into_string().unwrap()).unwrap();
+    assert_eq!(r2_json["created"], 1);
+    assert_eq!(r2_json["owner"], "ngocbd");
+
+    // Request 3: POST /api/tasks/create with SQL injection payload — sanitized & safely parameterized!
+    let r3 = ureq::post(&format!("{base_url}/api/tasks/create"))
+        .set("Content-Type", "application/json")
+        .send_string(r#"{"title":"test'); DROP TABLE tasks;--","owner":"sec_audit"}"#)
+        .expect("POST SQLi attempt");
+    assert_eq!(r3.status(), 201);
+
+    // Request 4: GET /api/tasks — verifies both rows persisted and `tasks` table was NOT dropped!
+    let r4 = ureq::get(&format!("{base_url}/api/tasks"))
+        .call()
+        .expect("GET /api/tasks");
+    assert_eq!(r4.status(), 200);
+    let rows: serde_json::Value = serde_json::from_str(&r4.into_string().unwrap()).unwrap();
+    let arr = rows.as_array().expect("JSON array of tasks");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["title"], "Ship Habogay v2.0");
+    assert_eq!(arr[1]["owner"], "sec_audit");
+    assert!(
+        !arr[1]["title"].as_str().unwrap().contains(';'),
+        "strict-text must strip ';' from title"
+    );
+
+    // Request 5: GET /admin/secret — outside HttpServerCap routes -> 404!
+    let r5 = ureq::get(&format!("{base_url}/admin/secret")).call();
+    match r5 {
+        Err(ureq::Error::Status(code, resp)) => {
+            assert_eq!(code, 404);
+            let body = resp.into_string().unwrap();
+            assert!(body.contains("route_outside_capability_scope"));
+        }
+        other => panic!("Expected 404 for route outside HttpServerCap, got {other:?}"),
+    }
+
+    let status = child.wait().expect("wait for hbg serve exit");
+    assert!(status.success(), "hbg serve should exit cleanly after 5 requests");
+    let _ = fs::remove_file(db_path);
+}
+
+#[test]
+fn test_example_09_sqli_and_cmdi_statically_blocked() {
+    let path = example_path("09_sqli_and_cmdi_fail.hbg");
+
+    let check_out = Command::new(hbg_bin())
+        .args(["check", path.to_str().unwrap()])
+        .output()
+        .expect("hbg check example 09");
+    assert!(
+        !check_out.status.success(),
+        "09_sqli_and_cmdi_fail.hbg MUST fail static verification"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    let diags = report["diagnostics"].as_array().unwrap();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["function"] == "vulnerable_http" && d["code"] == "E_TAINT_SINK_VIOLATION"),
+        "SQL injection in vulnerable_http MUST be rejected: {diags:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["function"] == "main" && d["code"] == "E_TAINT_SINK_VIOLATION"),
+        "Command injection in main MUST be rejected: {diags:?}"
+    );
+
+    // `hbg build` MUST refuse to build vulnerable code
+    let bad_bin = Path::new("/tmp/hbg_should_not_exist");
+    let _ = fs::remove_file(bad_bin);
+    let build_out = Command::new(hbg_bin())
+        .args(["build", path.to_str().unwrap(), "-o", bad_bin.to_str().unwrap()])
+        .output()
+        .expect("hbg build example 09");
+    assert!(!build_out.status.success());
+    assert!(!bad_bin.exists());
+}
+
+#[test]
+fn test_stdlib_deep_recursion_and_linux_cap_boundaries() {
+    // 1. Deep recursion via `fix` (factorial(10) = 3628800) + stdlib JSON/List/Blake3
+    let rec_src = r#"
+(module recursion_and_std
+  (fn main
+    (params)
+    (caps)
+    (eff)
+    (ret Int@Trusted)
+    (let ((fact (fix f ((n Int@Trusted)) Int@Trusted
+                  (if (binop <= n 1)
+                    1
+                    (binop * n (call f (binop - n 1))))))
+          (res  (call fact 10))
+          (lst  (std list-push (list Str "a" "b") "c"))
+          (n    (std list-len lst)))
+      (binop + res n))))
+"#;
+    let m = parse_module(rec_src).unwrap();
+    let r = check_module(&m);
+    assert!(r.ok, "recursion_and_std must check cleanly: {:?}", r.diagnostics);
+    match run_module(&m, None).unwrap() {
+        EvalOutcome::Completed { value, .. } => {
+            assert_eq!(value.kind, ValueKind::Int(3_628_803));
+        }
+        other => panic!("Expected Completed(3628803), got {other:?}"),
+    }
+
+    // 2. SqlCap table allowlist blocks unauthorized table statically
+    let bad_sql_table = r#"
+(module bad_table
+  (fn main
+    (params)
+    (caps (db (SqlCap :db ":memory:" :tables ("tasks") :mode "r")))
+    (eff Sql)
+    (ret Str@Untrusted)
+    (perform Sql sql-query db "SELECT * FROM users_secrets" (list Str))))
+"#;
+    let m_sql = parse_module(bad_sql_table).unwrap();
+    let r_sql = check_module(&m_sql);
+    assert!(!r_sql.ok);
+    assert!(r_sql.diagnostics.iter().any(|d| d.code == "E_CAP_SCOPE_VIOLATION"));
+
+    // 3. ProcCap binary allowlist blocks unauthorized binary statically
+    let bad_proc = r#"
+(module bad_proc
+  (fn main
+    (params)
+    (caps (p (ProcCap :bins ("uname"))))
+    (eff Proc)
+    (ret Str@Untrusted)
+    (perform Proc proc-exec p "rm" (list Str "-rf" "/"))))
+"#;
+    let m_proc = parse_module(bad_proc).unwrap();
+    let r_proc = check_module(&m_proc);
+    assert!(!r_proc.ok);
+    assert!(r_proc.diagnostics.iter().any(|d| d.code == "E_CAP_SCOPE_VIOLATION"));
+
+    // 4. CliCap env allowlist blocks unauthorized secret env var statically
+    let bad_env = r#"
+(module bad_env
+  (fn main
+    (params)
+    (caps (cli (CliCap :allow-env ("PORT") :allow-args false :allow-stdio false)))
+    (eff Cli)
+    (ret Str@Untrusted)
+    (perform Cli cli-env cli "AWS_SECRET_ACCESS_KEY")))
+"#;
+    let m_env = parse_module(bad_env).unwrap();
+    let r_env = check_module(&m_env);
+    assert!(!r_env.ok);
+    assert!(r_env.diagnostics.iter().any(|d| d.code == "E_CAP_SCOPE_VIOLATION"));
+
+    // 5. `hbg init --template backend` creates a valid verifiable project
+    let init_dir = Path::new("/tmp/hbg_init_backend_test");
+    let _ = fs::remove_dir_all(init_dir);
+    let init_out = Command::new(hbg_bin())
+        .args(["init", init_dir.to_str().unwrap(), "--template", "backend"])
+        .output()
+        .expect("hbg init backend");
+    assert!(init_out.status.success());
+    let server_hbg = init_dir.join("server.hbg");
+    assert!(server_hbg.exists());
+    let check_init = Command::new(hbg_bin())
+        .args(["check", server_hbg.to_str().unwrap()])
+        .output()
+        .expect("check scaffolded backend");
+    assert!(
+        check_init.status.success(),
+        "Scaffolded backend must pass check: {}",
+        String::from_utf8_lossy(&check_init.stdout)
+    );
+    let _ = fs::remove_dir_all(init_dir);
+
+    // 6. `hbg repl` evaluates expressions interactively
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut repl = Command::new(hbg_bin())
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn hbg repl");
+    {
+        let stdin = repl.stdin.as_mut().unwrap();
+        writeln!(stdin, "(binop + 20 22)").unwrap();
+        writeln!(stdin, "(std str-upper \"habogay\")").unwrap();
+        writeln!(stdin, ":quit").unwrap();
+    }
+    let repl_out = repl.wait_with_output().unwrap();
+    assert!(repl_out.status.success());
+    let repl_stdout = String::from_utf8_lossy(&repl_out.stdout);
+    assert!(repl_stdout.contains("Int(42)"));
+    assert!(repl_stdout.contains("Str(\"HABOGAY\")"));
+}
+

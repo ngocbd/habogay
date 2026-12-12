@@ -9,6 +9,11 @@ pub const AUDITED_POLICIES: &[&str] = &[
     "alnum-ident",
     "approval-token",
     "path-segment",
+    "int-str",
+    "safe-json",
+    "sql-param",
+    "cli-flag",
+    "http-route",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +59,13 @@ struct Checker<'a> {
 impl<'a> Checker<'a> {
     fn new(module: &'a Module) -> Self {
         let mut schemas = BTreeMap::new();
+        for s in builtin_schemas() {
+            let mut fields = BTreeMap::new();
+            for f in s.fields {
+                fields.insert(f.name, f.ty);
+            }
+            schemas.insert(s.name, fields);
+        }
         for s in &module.schemas {
             let mut fields = BTreeMap::new();
             for f in &s.fields {
@@ -573,14 +585,14 @@ impl<'a> Checker<'a> {
                 effs.extend(re);
                 let out_taint = lt.taint.join(rt.taint);
                 let out_base = match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                         if lt.base != BaseType::Int || rt.base != BaseType::Int {
                             self.emit("E_TYPE_MISMATCH", "Arithmetic binop requires Int operands");
                             return None;
                         }
                         BaseType::Int
                     }
-                    BinOp::Lt | BinOp::Le => {
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         if lt.base != BaseType::Int || rt.base != BaseType::Int {
                             self.emit("E_TYPE_MISMATCH", "Ordering binop requires Int operands");
                             return None;
@@ -617,6 +629,30 @@ impl<'a> Checker<'a> {
                     effs,
                 ))
             }
+            Expr::List { elem_ty, items } => {
+                let mut effs = BTreeSet::new();
+                let mut agg_taint = Taint::Trusted;
+                for item in items {
+                    let (it, ie) = self.check_expr(item, env, pc, allowed_effs)?;
+                    effs.extend(ie);
+                    if &it.base != elem_ty {
+                        self.emit(
+                            "E_TYPE_MISMATCH",
+                            format!("List element has type {:?}, expected {:?}", it.base, elem_ty),
+                        );
+                        return None;
+                    }
+                    agg_taint = agg_taint.join(it.taint);
+                }
+                Some((
+                    TaintedType {
+                        base: BaseType::List(Box::new(elem_ty.clone())),
+                        taint: agg_taint,
+                    },
+                    effs,
+                ))
+            }
+            Expr::Std { op, args } => self.check_std(*op, args, env, pc, allowed_effs),
             Expr::Record { schema, fields } => {
                 let Some(schema_fields) = self.schemas.get(schema).cloned() else {
                     self.emit("E_TYPE_MISMATCH", format!("Unknown schema '{schema}'"));
@@ -1153,11 +1189,432 @@ impl<'a> Checker<'a> {
                         }
                         Some((TaintedType::trusted(BaseType::Bool), effs))
                     }
-                    EffOp::Infer | EffOp::RequestCapGrant => {
+                    EffOp::FsExists => {
+                        if args.len() != 2 {
+                            self.emit("E_TYPE_MISMATCH", "fs-exists expects (cap, path)");
+                            return None;
+                        }
+                        self.require_trusted_pc(pc, "fs-exists");
+                        let CapType::FsCap { dir, mode } = cap else {
+                            self.emit("E_CAP_MISSING", "fs-exists requires FsCap");
+                            return None;
+                        };
+                        if !mode.allows_read() {
+                            self.emit(
+                                "E_CAP_SCOPE_VIOLATION",
+                                format!("FsCap(dir=\"{dir}\", mode=\"{}\") does not allow read", mode.as_str()),
+                            );
+                            return None;
+                        }
+                        let (path_ty, pe) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        effs.extend(pe);
+                        if path_ty.base != BaseType::Str {
+                            self.emit("E_TYPE_MISMATCH", "fs-exists path must be Str");
+                            return None;
+                        }
+                        if path_ty.taint != Taint::Trusted {
+                            self.emit("E_TAINT_SINK_VIOLATION", "fs-exists path must be Trusted");
+                            return None;
+                        }
+                        if let Expr::Lit(Literal::Str(path)) = &args[1] {
+                            if !dir_subpath(path, &dir) {
+                                self.emit(
+                                    "E_CAP_SCOPE_VIOLATION",
+                                    format!("Path '{path}' escapes FsCap(dir=\"{dir}\")"),
+                                );
+                                return None;
+                            }
+                        }
+                        Some((TaintedType::trusted(BaseType::Bool), effs))
+                    }
+                    EffOp::FsList => {
+                        if args.len() != 2 {
+                            self.emit("E_TYPE_MISMATCH", "fs-list expects (cap, dir)");
+                            return None;
+                        }
+                        self.require_trusted_pc(pc, "fs-list");
+                        let CapType::FsCap { dir, mode } = cap else {
+                            self.emit("E_CAP_MISSING", "fs-list requires FsCap");
+                            return None;
+                        };
+                        if !mode.allows_read() {
+                            self.emit(
+                                "E_CAP_SCOPE_VIOLATION",
+                                format!("FsCap(dir=\"{dir}\", mode=\"{}\") does not allow read", mode.as_str()),
+                            );
+                            return None;
+                        }
+                        let (path_ty, pe) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        effs.extend(pe);
+                        if path_ty.base != BaseType::Str {
+                            self.emit("E_TYPE_MISMATCH", "fs-list dir must be Str");
+                            return None;
+                        }
+                        if path_ty.taint != Taint::Trusted {
+                            self.emit("E_TAINT_SINK_VIOLATION", "fs-list dir must be Trusted");
+                            return None;
+                        }
+                        if let Expr::Lit(Literal::Str(path)) = &args[1] {
+                            if !dir_subpath(path, &dir) {
+                                self.emit(
+                                    "E_CAP_SCOPE_VIOLATION",
+                                    format!("Path '{path}' escapes FsCap(dir=\"{dir}\")"),
+                                );
+                                return None;
+                            }
+                        }
+                        Some((TaintedType::untrusted(BaseType::List(Box::new(BaseType::Str))), effs))
+                    }
+                    EffOp::FsAppend => {
+                        if args.len() != 3 {
+                            self.emit("E_TYPE_MISMATCH", "fs-append expects (cap, path, data)");
+                            return None;
+                        }
+                        self.require_trusted_pc(pc, "fs-append");
+                        let CapType::FsCap { dir, mode } = cap else {
+                            self.emit("E_CAP_MISSING", "fs-append requires FsCap");
+                            return None;
+                        };
+                        if !mode.allows_write() {
+                            self.emit(
+                                "E_CAP_SCOPE_VIOLATION",
+                                format!("FsCap(dir=\"{dir}\", mode=\"{}\") does not allow write", mode.as_str()),
+                            );
+                            return None;
+                        }
+                        let (path_ty, pe) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        let (data_ty, de) = self.check_expr(&args[2], env, pc, allowed_effs)?;
+                        effs.extend(pe);
+                        effs.extend(de);
+                        if path_ty.base != BaseType::Str || data_ty.base != BaseType::Str {
+                            self.emit("E_TYPE_MISMATCH", "fs-append path and data must be Str");
+                            return None;
+                        }
+                        if path_ty.taint != Taint::Trusted || data_ty.taint != Taint::Trusted {
+                            self.emit(
+                                "E_TAINT_SINK_VIOLATION",
+                                "Untrusted value cannot flow into sensitive sink 'fs-append' without Sanitizer",
+                            );
+                            return None;
+                        }
+                        if let Expr::Lit(Literal::Str(path)) = &args[1] {
+                            if !dir_subpath(path, &dir) {
+                                self.emit(
+                                    "E_CAP_SCOPE_VIOLATION",
+                                    format!("Path '{path}' escapes FsCap(dir=\"{dir}\")"),
+                                );
+                                return None;
+                            }
+                        }
+                        Some((TaintedType::trusted(BaseType::Unit), effs))
+                    }
+                    EffOp::CliArgs => {
+                        if args.len() != 1 {
+                            self.emit("E_TYPE_MISMATCH", "cli-args expects (cap)");
+                            return None;
+                        }
+                        let CapType::CliCap { allow_args, .. } = cap else {
+                            self.emit("E_CAP_MISSING", "cli-args requires CliCap");
+                            return None;
+                        };
+                        if !allow_args {
+                            self.emit("E_CAP_SCOPE_VIOLATION", "CliCap does not allow reading CLI args");
+                            return None;
+                        }
+                        Some((TaintedType::untrusted(BaseType::List(Box::new(BaseType::Str))), effs))
+                    }
+                    EffOp::CliArg => {
+                        if args.len() != 3 {
+                            self.emit("E_TYPE_MISMATCH", "cli-arg expects (cap, index, default)");
+                            return None;
+                        }
+                        let CapType::CliCap { allow_args, .. } = cap else {
+                            self.emit("E_CAP_MISSING", "cli-arg requires CliCap");
+                            return None;
+                        };
+                        if !allow_args {
+                            self.emit("E_CAP_SCOPE_VIOLATION", "CliCap does not allow reading CLI args");
+                            return None;
+                        }
+                        let (idx_ty, ie) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        let (def_ty, de) = self.check_expr(&args[2], env, pc, allowed_effs)?;
+                        effs.extend(ie);
+                        effs.extend(de);
+                        if idx_ty.base != BaseType::Int || def_ty.base != BaseType::Str {
+                            self.emit("E_TYPE_MISMATCH", "cli-arg expects (cap, Int, Str)");
+                            return None;
+                        }
+                        Some((TaintedType::untrusted(BaseType::Str), effs))
+                    }
+                    EffOp::CliEnv => {
+                        if args.len() != 2 {
+                            self.emit("E_TYPE_MISMATCH", "cli-env expects (cap, var_name)");
+                            return None;
+                        }
+                        let CapType::CliCap { allow_env, .. } = cap else {
+                            self.emit("E_CAP_MISSING", "cli-env requires CliCap");
+                            return None;
+                        };
+                        let (key_ty, ke) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        effs.extend(ke);
+                        if key_ty.base != BaseType::Str {
+                            self.emit("E_TYPE_MISMATCH", "cli-env variable name must be Str");
+                            return None;
+                        }
+                        if key_ty.taint != Taint::Trusted {
+                            self.emit("E_TAINT_SINK_VIOLATION", "cli-env variable name must be Trusted");
+                            return None;
+                        }
+                        if let Expr::Lit(Literal::Str(var_name)) = &args[1] {
+                            if !allow_env.iter().any(|k| k == var_name) {
+                                self.emit(
+                                    "E_CAP_SCOPE_VIOLATION",
+                                    format!("Environment variable '{var_name}' is not allowed by CliCap(allow-env={allow_env:?})"),
+                                );
+                                return None;
+                            }
+                        }
+                        Some((TaintedType::untrusted(BaseType::Str), effs))
+                    }
+                    EffOp::CliPrint | EffOp::CliEprint => {
+                        let op_name = if *op == EffOp::CliPrint { "cli-print" } else { "cli-eprint" };
+                        if args.len() != 2 {
+                            self.emit("E_TYPE_MISMATCH", format!("{op_name} expects (cap, message)"));
+                            return None;
+                        }
+                        self.require_trusted_pc(pc, op_name);
+                        let CapType::CliCap { allow_stdio, .. } = cap else {
+                            self.emit("E_CAP_MISSING", format!("{op_name} requires CliCap"));
+                            return None;
+                        };
+                        if !allow_stdio {
+                            self.emit("E_CAP_SCOPE_VIOLATION", format!("CliCap does not allow stdio for {op_name}"));
+                            return None;
+                        }
+                        let (msg_ty, me) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        effs.extend(me);
+                        if msg_ty.base != BaseType::Str {
+                            self.emit("E_TYPE_MISMATCH", format!("{op_name} message must be Str"));
+                            return None;
+                        }
+                        if msg_ty.taint != Taint::Trusted {
+                            self.emit(
+                                "E_TAINT_SINK_VIOLATION",
+                                format!("Untrusted value cannot flow into '{op_name}' without Sanitizer"),
+                            );
+                            return None;
+                        }
+                        Some((TaintedType::trusted(BaseType::Unit), effs))
+                    }
+                    EffOp::CliReadLine => {
+                        if args.len() != 1 {
+                            self.emit("E_TYPE_MISMATCH", "cli-read-line expects (cap)");
+                            return None;
+                        }
+                        let CapType::CliCap { allow_stdio, .. } = cap else {
+                            self.emit("E_CAP_MISSING", "cli-read-line requires CliCap");
+                            return None;
+                        };
+                        if !allow_stdio {
+                            self.emit("E_CAP_SCOPE_VIOLATION", "CliCap does not allow stdio");
+                            return None;
+                        }
+                        Some((TaintedType::untrusted(BaseType::Str), effs))
+                    }
+                    EffOp::ProcExec => {
+                        if args.len() != 3 {
+                            self.emit("E_TYPE_MISMATCH", "proc-exec expects (cap, bin, args_list)");
+                            return None;
+                        }
+                        self.require_trusted_pc(pc, "proc-exec");
+                        let CapType::ProcCap { bins } = cap else {
+                            self.emit("E_CAP_MISSING", "proc-exec requires ProcCap");
+                            return None;
+                        };
+                        let (bin_ty, be) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        let (argv_ty, ae) = self.check_expr(&args[2], env, pc, allowed_effs)?;
+                        effs.extend(be);
+                        effs.extend(ae);
+                        if bin_ty.base != BaseType::Str
+                            || argv_ty.base != BaseType::List(Box::new(BaseType::Str))
+                        {
+                            self.emit("E_TYPE_MISMATCH", "proc-exec expects (cap, Str, List<Str>)");
+                            return None;
+                        }
+                        if bin_ty.taint != Taint::Trusted || argv_ty.taint != Taint::Trusted {
+                            self.emit(
+                                "E_TAINT_SINK_VIOLATION",
+                                "Untrusted binary or argument list cannot flow into sensitive sink 'proc-exec' without Sanitizer",
+                            );
+                            return None;
+                        }
+                        if let Expr::Lit(Literal::Str(bin_name)) = &args[1] {
+                            if !bins.iter().any(|b| b == bin_name) {
+                                self.emit(
+                                    "E_CAP_SCOPE_VIOLATION",
+                                    format!("Binary '{bin_name}' is not allowed by ProcCap(bins={bins:?})"),
+                                );
+                                return None;
+                            }
+                        }
+                        Some((TaintedType::untrusted(BaseType::Str), effs))
+                    }
+                    EffOp::SqlExec | EffOp::SqlQuery => {
+                        let is_exec = *op == EffOp::SqlExec;
+                        let op_name = if is_exec { "sql-exec" } else { "sql-query" };
+                        if args.len() != 3 {
+                            self.emit("E_TYPE_MISMATCH", format!("{op_name} expects (cap, sql, params_list)"));
+                            return None;
+                        }
+                        self.require_trusted_pc(pc, op_name);
+                        let CapType::SqlCap { db, tables, mode } = cap else {
+                            self.emit("E_CAP_MISSING", format!("{op_name} requires SqlCap"));
+                            return None;
+                        };
+                        if is_exec && !mode.allows_write() {
+                            self.emit(
+                                "E_CAP_SCOPE_VIOLATION",
+                                format!("SqlCap(db=\"{db}\", mode=\"{}\") does not allow write", mode.as_str()),
+                            );
+                            return None;
+                        }
+                        if !is_exec && !mode.allows_read() {
+                            self.emit(
+                                "E_CAP_SCOPE_VIOLATION",
+                                format!("SqlCap(db=\"{db}\", mode=\"{}\") does not allow read", mode.as_str()),
+                            );
+                            return None;
+                        }
+                        let (sql_ty, se) = self.check_expr(&args[1], env, pc, allowed_effs)?;
+                        let (params_ty, pe) = self.check_expr(&args[2], env, pc, allowed_effs)?;
+                        effs.extend(se);
+                        effs.extend(pe);
+                        if sql_ty.base != BaseType::Str
+                            || params_ty.base != BaseType::List(Box::new(BaseType::Str))
+                        {
+                            self.emit("E_TYPE_MISMATCH", format!("{op_name} expects (cap, Str, List<Str>)"));
+                            return None;
+                        }
+                        if sql_ty.taint != Taint::Trusted {
+                            self.emit(
+                                "E_TAINT_SINK_VIOLATION",
+                                format!("Untrusted SQL query string blocked at '{op_name}' sink (use Trusted SQL + parameterized params)"),
+                            );
+                            return None;
+                        }
+                        if params_ty.taint != Taint::Trusted {
+                            self.emit(
+                                "E_TAINT_SINK_VIOLATION",
+                                format!("Untrusted SQL parameters blocked at '{op_name}' sink (sanitize with 'sql-param' / 'alnum-ident' / 'int-str')"),
+                            );
+                            return None;
+                        }
+                        if let Expr::Lit(Literal::Str(sql_lit)) = &args[1] {
+                            match extract_sql_tables(sql_lit) {
+                                Err(msg) => {
+                                    self.emit("E_CAP_SCOPE_VIOLATION", msg);
+                                    return None;
+                                }
+                                Ok(referenced) => {
+                                    for tbl in referenced {
+                                        if !tables.iter().any(|t| t.eq_ignore_ascii_case(&tbl)) {
+                                            self.emit(
+                                                "E_CAP_SCOPE_VIOLATION",
+                                                format!(
+                                                    "SQL table '{tbl}' is outside SqlCap(db=\"{db}\", tables={tables:?})"
+                                                ),
+                                            );
+                                            return None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if is_exec {
+                            Some((TaintedType::trusted(BaseType::Int), effs))
+                        } else {
+                            Some((TaintedType::untrusted(BaseType::Str), effs))
+                        }
+                    }
+                    EffOp::Infer | EffOp::RequestCapGrant | EffOp::HttpServe => {
                         self.emit("E_TYPE_MISMATCH", "Invalid special perform syntax");
                         None
                     }
                 }
+            }
+            Expr::PerformHttpServe {
+                cap_var,
+                handler_fn,
+                handler_caps,
+            } => {
+                self.require_eff(Eff::Http, allowed_effs);
+                self.require_trusted_pc(pc, "http-serve");
+                let cap = self.lookup_cap(&Expr::Var(cap_var.clone()), env)?;
+                if !matches!(cap, CapType::HttpServerCap { .. }) {
+                    self.emit("E_CAP_MISSING", "http-serve requires HttpServerCap");
+                    return None;
+                }
+                let Some(sig) = self.fn_sigs.get(handler_fn).cloned() else {
+                    self.emit(
+                        "E_UNBOUND_VAR",
+                        format!("HTTP handler function '{handler_fn}' is not defined"),
+                    );
+                    return None;
+                };
+                if sig.params.len() != 1
+                    || sig.params[0].base != BaseType::Named("HttpRequest".into())
+                    || sig.params[0].taint != Taint::Untrusted
+                {
+                    self.emit(
+                        "E_TYPE_MISMATCH",
+                        format!(
+                            "HTTP handler '{handler_fn}' must take exactly (req HttpRequest@Untrusted)"
+                        ),
+                    );
+                    return None;
+                }
+                if sig.ret.base != BaseType::Named("HttpResponse".into())
+                    || sig.ret.taint != Taint::Trusted
+                {
+                    self.emit(
+                        "E_TAINT_RETURN_MISMATCH",
+                        format!(
+                            "HTTP handler '{handler_fn}' must return HttpResponse@Trusted"
+                        ),
+                    );
+                    return None;
+                }
+                if handler_caps.len() != sig.caps.len() {
+                    self.emit(
+                        "E_CAP_MISSING",
+                        format!(
+                            "http-serve handler '{handler_fn}' requires {} capabilities, got {}",
+                            sig.caps.len(),
+                            handler_caps.len()
+                        ),
+                    );
+                    return None;
+                }
+                for (cap_expr, required) in handler_caps.iter().zip(sig.caps.iter()) {
+                    let provided = self.lookup_cap(cap_expr, env)?;
+                    if !required.attenuates(&provided) {
+                        self.emit(
+                            "E_CAP_SCOPE_VIOLATION",
+                            format!(
+                                "Capability {:?} passed to HTTP handler '{handler_fn}' does not satisfy {:?}",
+                                provided, required
+                            ),
+                        );
+                        return None;
+                    }
+                }
+                let mut effs = BTreeSet::new();
+                effs.insert(Eff::Http);
+                for e in sig.effs {
+                    self.require_eff(e, allowed_effs);
+                    effs.insert(e);
+                }
+                Some((TaintedType::trusted(BaseType::Unit), effs))
             }
             Expr::Handle {
                 body,
@@ -1198,9 +1655,17 @@ impl<'a> Checker<'a> {
                             TaintedType::trusted(BaseType::Str),
                             TaintedType::untrusted(BaseType::Str),
                         ),
-                        EffOp::FsWrite => (
+                        EffOp::FsWrite | EffOp::FsAppend => (
                             TaintedType::trusted(BaseType::Str),
                             TaintedType::trusted(BaseType::Unit),
+                        ),
+                        EffOp::FsExists => (
+                            TaintedType::trusted(BaseType::Str),
+                            TaintedType::trusted(BaseType::Bool),
+                        ),
+                        EffOp::FsList => (
+                            TaintedType::trusted(BaseType::Str),
+                            TaintedType::untrusted(BaseType::List(Box::new(BaseType::Str))),
                         ),
                         EffOp::ClockNow => (
                             TaintedType::trusted(BaseType::Unit),
@@ -1217,6 +1682,26 @@ impl<'a> Checker<'a> {
                         EffOp::BreakGlass => (
                             TaintedType::trusted(BaseType::Str),
                             TaintedType::trusted(BaseType::Bool),
+                        ),
+                        EffOp::CliArgs => (
+                            TaintedType::trusted(BaseType::Unit),
+                            TaintedType::untrusted(BaseType::List(Box::new(BaseType::Str))),
+                        ),
+                        EffOp::CliArg | EffOp::CliEnv | EffOp::CliReadLine => (
+                            TaintedType::trusted(BaseType::Str),
+                            TaintedType::untrusted(BaseType::Str),
+                        ),
+                        EffOp::CliPrint | EffOp::CliEprint | EffOp::HttpServe => (
+                            TaintedType::trusted(BaseType::Str),
+                            TaintedType::trusted(BaseType::Unit),
+                        ),
+                        EffOp::ProcExec | EffOp::SqlQuery => (
+                            TaintedType::trusted(BaseType::Str),
+                            TaintedType::untrusted(BaseType::Str),
+                        ),
+                        EffOp::SqlExec => (
+                            TaintedType::trusted(BaseType::Str),
+                            TaintedType::trusted(BaseType::Int),
                         ),
                     };
                     let mut h_env = env.clone();
@@ -1286,6 +1771,262 @@ impl<'a> Checker<'a> {
                 Some((last, effs))
             }
         }
+    }
+
+    fn check_std(
+        &mut self,
+        op: StdOp,
+        args: &[Expr],
+        env: &BTreeMap<String, Binding>,
+        pc: Taint,
+        allowed_effs: &BTreeSet<Eff>,
+    ) -> Option<(TaintedType, BTreeSet<Eff>)> {
+        let mut effs = BTreeSet::new();
+        let mut arg_tys = Vec::with_capacity(args.len());
+        let mut agg_taint = Taint::Trusted;
+        for a in args {
+            let (at, ae) = self.check_expr(a, env, pc, allowed_effs)?;
+            effs.extend(ae);
+            agg_taint = agg_taint.join(at.taint);
+            arg_tys.push(at);
+        }
+
+        let check_arity = |this: &mut Self, expected: usize, name: &str| -> bool {
+            if arg_tys.len() != expected {
+                this.emit(
+                    "E_TYPE_MISMATCH",
+                    format!("std '{name}' expects {expected} arguments, got {}", arg_tys.len()),
+                );
+                false
+            } else {
+                true
+            }
+        };
+
+        let out_base = match op {
+            StdOp::Not => {
+                if !check_arity(self, 1, "not") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Bool {
+                    self.emit("E_TYPE_MISMATCH", "std 'not' expects Bool");
+                    return None;
+                }
+                BaseType::Bool
+            }
+            StdOp::StrLen => {
+                if !check_arity(self, 1, "str-len") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str {
+                    self.emit("E_TYPE_MISMATCH", "std 'str-len' expects Str");
+                    return None;
+                }
+                BaseType::Int
+            }
+            StdOp::StrContains | StdOp::StrStartsWith | StdOp::StrEndsWith => {
+                if !check_arity(self, 2, "str predicate") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str || arg_tys[1].base != BaseType::Str {
+                    self.emit("E_TYPE_MISMATCH", "std string predicate expects (Str, Str)");
+                    return None;
+                }
+                BaseType::Bool
+            }
+            StdOp::StrTrim | StdOp::StrLower | StdOp::StrUpper | StdOp::JsonEscape | StdOp::Blake3 => {
+                if !check_arity(self, 1, "str transform") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str {
+                    self.emit("E_TYPE_MISMATCH", "std string transform expects Str");
+                    return None;
+                }
+                BaseType::Str
+            }
+            StdOp::StrSplit => {
+                if !check_arity(self, 2, "str-split") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str || arg_tys[1].base != BaseType::Str {
+                    self.emit("E_TYPE_MISMATCH", "std 'str-split' expects (Str, Str)");
+                    return None;
+                }
+                BaseType::List(Box::new(BaseType::Str))
+            }
+            StdOp::StrReplace => {
+                if !check_arity(self, 3, "str-replace") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str
+                    || arg_tys[1].base != BaseType::Str
+                    || arg_tys[2].base != BaseType::Str
+                {
+                    self.emit("E_TYPE_MISMATCH", "std 'str-replace' expects (Str, Str, Str)");
+                    return None;
+                }
+                BaseType::Str
+            }
+            StdOp::StrSlice => {
+                if !check_arity(self, 3, "str-slice") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str
+                    || arg_tys[1].base != BaseType::Int
+                    || arg_tys[2].base != BaseType::Int
+                {
+                    self.emit("E_TYPE_MISMATCH", "std 'str-slice' expects (Str, Int, Int)");
+                    return None;
+                }
+                BaseType::Str
+            }
+            StdOp::IntToStr => {
+                if !check_arity(self, 1, "int-to-str") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Int {
+                    self.emit("E_TYPE_MISMATCH", "std 'int-to-str' expects Int");
+                    return None;
+                }
+                BaseType::Str
+            }
+            StdOp::StrToInt => {
+                if !check_arity(self, 2, "str-to-int") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str || arg_tys[1].base != BaseType::Int {
+                    self.emit("E_TYPE_MISMATCH", "std 'str-to-int' expects (Str, default_Int)");
+                    return None;
+                }
+                BaseType::Int
+            }
+            StdOp::ListLen => {
+                if !check_arity(self, 1, "list-len") {
+                    return None;
+                }
+                if !matches!(arg_tys[0].base, BaseType::List(_)) {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-len' expects List<T>");
+                    return None;
+                }
+                BaseType::Int
+            }
+            StdOp::ListGet => {
+                if !check_arity(self, 3, "list-get") {
+                    return None;
+                }
+                let BaseType::List(elem) = &arg_tys[0].base else {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-get' first argument must be List<T>");
+                    return None;
+                };
+                if arg_tys[1].base != BaseType::Int {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-get' index must be Int");
+                    return None;
+                }
+                if &arg_tys[2].base != elem.as_ref() {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-get' default must match list element type");
+                    return None;
+                }
+                elem.as_ref().clone()
+            }
+            StdOp::ListPush => {
+                if !check_arity(self, 2, "list-push") {
+                    return None;
+                }
+                let BaseType::List(elem) = &arg_tys[0].base else {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-push' first argument must be List<T>");
+                    return None;
+                };
+                if &arg_tys[1].base != elem.as_ref() {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-push' value must match list element type");
+                    return None;
+                }
+                arg_tys[0].base.clone()
+            }
+            StdOp::ListJoin => {
+                if !check_arity(self, 2, "list-join") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::List(Box::new(BaseType::Str))
+                    || arg_tys[1].base != BaseType::Str
+                {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-join' expects (List<Str>, Str)");
+                    return None;
+                }
+                BaseType::Str
+            }
+            StdOp::ListContains => {
+                if !check_arity(self, 2, "list-contains") {
+                    return None;
+                }
+                let BaseType::List(elem) = &arg_tys[0].base else {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-contains' first argument must be List<T>");
+                    return None;
+                };
+                if &arg_tys[1].base != elem.as_ref() {
+                    self.emit("E_TYPE_MISMATCH", "std 'list-contains' needle must match list element type");
+                    return None;
+                }
+                BaseType::Bool
+            }
+            StdOp::JsonGet => {
+                if !check_arity(self, 2, "json-get") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str || arg_tys[1].base != BaseType::Str {
+                    self.emit("E_TYPE_MISMATCH", "std 'json-get' expects (json_Str, key_Str)");
+                    return None;
+                }
+                BaseType::Str
+            }
+            StdOp::JsonObj => {
+                if !arg_tys.len().is_multiple_of(2) {
+                    self.emit("E_TYPE_MISMATCH", "std 'json-obj' expects even number of (key val) args");
+                    return None;
+                }
+                for pair in arg_tys.chunks(2) {
+                    if pair[0].base != BaseType::Str {
+                        self.emit("E_TYPE_MISMATCH", "std 'json-obj' keys must be Str");
+                        return None;
+                    }
+                    if !matches!(
+                        pair[1].base,
+                        BaseType::Str | BaseType::Int | BaseType::Bool
+                    ) {
+                        self.emit("E_TYPE_MISMATCH", "std 'json-obj' values must be Str, Int, or Bool");
+                        return None;
+                    }
+                }
+                BaseType::Str
+            }
+            StdOp::JsonArrayLen => {
+                if !check_arity(self, 1, "json-array-len") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str {
+                    self.emit("E_TYPE_MISMATCH", "std 'json-array-len' expects Str");
+                    return None;
+                }
+                BaseType::Int
+            }
+            StdOp::JsonArrayGet => {
+                if !check_arity(self, 2, "json-array-get") {
+                    return None;
+                }
+                if arg_tys[0].base != BaseType::Str || arg_tys[1].base != BaseType::Int {
+                    self.emit("E_TYPE_MISMATCH", "std 'json-array-get' expects (json_Str, index_Int)");
+                    return None;
+                }
+                BaseType::Str
+            }
+        };
+
+        Some((
+            TaintedType {
+                base: out_base,
+                taint: agg_taint,
+            },
+            effs,
+        ))
     }
 }
 

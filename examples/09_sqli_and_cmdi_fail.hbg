@@ -1,0 +1,32 @@
+; Security negative test: MUST FAIL `hbg check` with E_TAINT_SINK_VIOLATION.
+; Demonstrates that Habogay statically blocks BOTH:
+;   1. SQL injection (concatenating Untrusted HTTP input into sql-exec)
+;   2. Command injection (passing Untrusted CLI arg directly into proc-exec)
+
+(module sqli_and_cmdi_fail
+  (fn vulnerable_http
+    (params (req HttpRequest@Untrusted))
+    (caps
+      (db (SqlCap :db "/tmp/hbg_fail.db" :tables ("tasks") :mode "rw")))
+    (eff Sql)
+    (ret HttpResponse@Trusted)
+    (let ((raw_title (std json-get (get req body) "title"))
+          ; VULNERABLE: directly interpolating untrusted input into SQL!
+          (bad_sql   (binop concat "INSERT INTO tasks (title) VALUES ('" (binop concat raw_title "')")))
+          (_rows     (perform Sql sql-exec db bad_sql (list Str))))
+      (record HttpResponse
+        (status 200)
+        (content_type "application/json")
+        (body "{\"ok\":true}"))))
+
+  (fn main
+    (params)
+    (caps
+      (cli  (CliCap :allow-env () :allow-args true :allow-stdio true))
+      (proc (ProcCap :bins ("uname"))))
+    (eff Cli Proc)
+    (ret Unit@Trusted)
+    (let ((raw_flag (perform Cli cli-arg cli 0 "-a"))
+          ; VULNERABLE: passing unsanitized CLI arg directly to proc-exec!
+          (_out     (perform Proc proc-exec proc "uname" (list Str raw_flag))))
+      unit)))

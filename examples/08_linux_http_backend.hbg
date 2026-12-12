@@ -1,0 +1,66 @@
+; Real Linux HTTP + SQLite REST Backend written 100% in Habogay.
+; Demonstrates HttpServerCap (route allowlist), SqlCap (SQLite table allowlist + prepared statements),
+; automatic Untrusted tainting on every incoming HttpRequest, and compile-time SQLi/XSS prevention.
+;
+; Start server:
+;   hbg serve examples/08_linux_http_backend.hbg --bind 127.0.0.1:18080
+; Or compile to a standalone Linux backend binary:
+;   hbg build examples/08_linux_http_backend.hbg -o /tmp/hbg-task-api
+;   /tmp/hbg-task-api
+
+(module task_api_backend
+  (fn json_response
+    (params (status Int@Trusted) (body Str@Trusted))
+    (caps)
+    (eff)
+    (ret HttpResponse@Trusted)
+    (record HttpResponse
+      (status status)
+      (content_type "application/json")
+      (body body)))
+
+  (fn handle_request
+    (params (req HttpRequest@Untrusted))
+    (caps
+      (db (SqlCap :db "/tmp/hbg_tasks.db" :tables ("tasks") :mode "rw")))
+    (eff Sql)
+    (ret HttpResponse@Trusted)
+    (let ((raw_method (get req method))
+          (raw_path   (get req path))
+          (raw_body   (get req body))
+          (method     (sanitize :policy "alnum-ident" raw_method))
+          (path       (sanitize :policy "http-route" raw_path)))
+      (if (binop == path "/health")
+        (call json_response 200
+          (std json-obj "status" "ok" "service" "habogay-task-api"))
+        (if (binop and (binop == method "POST") (binop == path "/api/tasks/create"))
+          (let ((raw_title (std json-get raw_body "title"))
+                (raw_owner (std json-get raw_body "owner"))
+                (title     (sanitize :policy "strict-text" raw_title))
+                (owner     (sanitize :policy "alnum-ident" raw_owner))
+                (inserted  (perform Sql sql-exec db
+                             "INSERT INTO tasks (title, owner) VALUES (?, ?)"
+                             (list Str title owner))))
+            (call json_response 201
+              (std json-obj "created" inserted "title" title "owner" owner)))
+          (if (binop and (binop == method "GET") (binop == path "/api/tasks"))
+            (let ((raw_rows  (perform Sql sql-query db
+                               "SELECT id, title, owner FROM tasks ORDER BY id ASC"
+                               (list Str)))
+                  (safe_rows (sanitize :policy "safe-json" raw_rows)))
+              (call json_response 200 safe_rows))
+            (call json_response 405
+              (std json-obj "error" "method_not_allowed")))))))
+
+  (fn main
+    (params)
+    (caps
+      (http (HttpServerCap :bind "127.0.0.1:18080" :routes ("/health" "/api/tasks" "/api/tasks/create")))
+      (db   (SqlCap :db "/tmp/hbg_tasks.db" :tables ("tasks") :mode "rw")))
+    (eff Http Sql)
+    (ret Unit@Trusted)
+    (seq
+      (perform Sql sql-exec db
+        "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, owner TEXT NOT NULL)"
+        (list Str))
+      (perform Http http-serve http handle_request db))))

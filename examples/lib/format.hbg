@@ -1,0 +1,18 @@
+; Shared formatting library imported by Linux CLI applications.
+
+(module format_lib
+  (fn format_kv
+    (params (key Str@Trusted) (val Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (binop concat (binop concat key ": ") val))
+
+  (fn format_banner
+    (params (title Str@Trusted) (body Str@Trusted))
+    (caps)
+    (eff)
+    (ret Str@Trusted)
+    (binop concat
+      (binop concat "=== " (binop concat title " ===\n"))
+      (binop concat body "\n"))))

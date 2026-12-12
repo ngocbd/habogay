@@ -254,6 +254,19 @@ fn expect_list(sexpr: &SExpr) -> Result<&[SExpr], ParseError> {
     }
 }
 
+pub fn parse_expr_str(src: &str) -> Result<Expr, ParseError> {
+    let tokens = tokenize(src)?;
+    let sexprs = parse_sexprs(&tokens)?;
+    if sexprs.len() != 1 {
+        return Err(ParseError {
+            message: format!("Expected a single expression, found {}", sexprs.len()),
+            line: 1,
+            col: 1,
+        });
+    }
+    parse_expr(&sexprs[0])
+}
+
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     let tokens = tokenize(src)?;
     let sexprs = parse_sexprs(&tokens)?;
@@ -269,6 +282,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         return Err(err_at(&sexprs[0], "Top-level form must be (module <name> <decl>*)"));
     }
     let name = expect_atom(&items[1])?.to_string();
+    let mut imports = Vec::new();
     let mut schemas = Vec::new();
     let mut functions = Vec::new();
 
@@ -278,12 +292,18 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             return Err(err_at(decl, "Empty declaration"));
         }
         match expect_atom(&d_items[0])? {
+            "import" => {
+                if d_items.len() != 2 {
+                    return Err(err_at(decl, "Expected (import \"path/to/module.hbg\")"));
+                }
+                imports.push(expect_str(&d_items[1])?.to_string());
+            }
             "schema" => schemas.push(parse_schema(decl, d_items)?),
             "fn" => functions.push(parse_fn(decl, d_items)?),
             other => {
                 return Err(err_at(
                     &d_items[0],
-                    format!("Unknown declaration '{other}'; expected 'schema' or 'fn'"),
+                    format!("Unknown declaration '{other}'; expected 'import', 'schema', or 'fn'"),
                 ))
             }
         }
@@ -291,6 +311,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
 
     Ok(Module {
         name,
+        imports,
         schemas,
         functions,
     })
@@ -411,12 +432,28 @@ fn parse_tainted_type(sexpr: &SExpr) -> Result<TaintedType, ParseError> {
                 Ok(TaintedType::trusted(parse_base_type_atom(a, sexpr)?))
             }
         }
-        SExpr::List(_, _, _) => Ok(TaintedType::trusted(parse_base_type(sexpr)?)),
+        SExpr::List(items, _, _) => {
+            if items.len() == 2 {
+                if let Ok(head) = expect_atom(&items[0]) {
+                    if head == "Trusted" {
+                        return Ok(TaintedType::trusted(parse_base_type(&items[1])?));
+                    }
+                    if head == "Untrusted" {
+                        return Ok(TaintedType::untrusted(parse_base_type(&items[1])?));
+                    }
+                }
+            }
+            Ok(TaintedType::trusted(parse_base_type(sexpr)?))
+        }
         SExpr::Str(_, _, _) => Err(err_at(sexpr, "Unexpected string in type position")),
     }
 }
 
 fn parse_base_type_atom(a: &str, sexpr: &SExpr) -> Result<BaseType, ParseError> {
+    if let Some(inner) = a.strip_prefix("List<").and_then(|s| s.strip_suffix('>')) {
+        let elem = parse_base_type_atom(inner, sexpr)?;
+        return Ok(BaseType::List(Box::new(elem)));
+    }
     match a {
         "Unit" => Ok(BaseType::Unit),
         "Bool" => Ok(BaseType::Bool),
@@ -440,6 +477,12 @@ fn parse_base_type(sexpr: &SExpr) -> Result<BaseType, ParseError> {
                 return Err(err_at(sexpr, "Empty type expression"));
             }
             match expect_atom(&items[0])? {
+                "List" => {
+                    if items.len() != 2 {
+                        return Err(err_at(sexpr, "Expected (List <base-type>)"));
+                    }
+                    Ok(BaseType::List(Box::new(parse_base_type(&items[1])?)))
+                }
                 "Record" => {
                     let mut fields = Vec::new();
                     for f in &items[1..] {
@@ -498,6 +541,10 @@ fn parse_eff(sexpr: &SExpr) -> Result<Eff, ParseError> {
         "Infer" => Ok(Eff::Infer),
         "Mcp" => Ok(Eff::Mcp),
         "BreakGlass" => Ok(Eff::BreakGlass),
+        "Cli" => Ok(Eff::Cli),
+        "Proc" => Ok(Eff::Proc),
+        "Sql" => Ok(Eff::Sql),
+        "Http" => Ok(Eff::Http),
         other => Err(err_at(sexpr, format!("Unknown effect label '{other}'"))),
     }
 }
@@ -508,13 +555,34 @@ fn parse_eff_op(sexpr: &SExpr) -> Result<EffOp, ParseError> {
         "net-post" => Ok(EffOp::NetPost),
         "fs-read" => Ok(EffOp::FsRead),
         "fs-write" => Ok(EffOp::FsWrite),
+        "fs-exists" => Ok(EffOp::FsExists),
+        "fs-list" => Ok(EffOp::FsList),
+        "fs-append" => Ok(EffOp::FsAppend),
         "clock-now" => Ok(EffOp::ClockNow),
         "request-approval" => Ok(EffOp::RequestApproval),
         "request-cap-grant" => Ok(EffOp::RequestCapGrant),
         "infer" => Ok(EffOp::Infer),
         "mcp-call" => Ok(EffOp::McpCall),
         "break-glass" => Ok(EffOp::BreakGlass),
+        "cli-args" => Ok(EffOp::CliArgs),
+        "cli-arg" => Ok(EffOp::CliArg),
+        "cli-env" => Ok(EffOp::CliEnv),
+        "cli-print" => Ok(EffOp::CliPrint),
+        "cli-eprint" => Ok(EffOp::CliEprint),
+        "cli-read-line" => Ok(EffOp::CliReadLine),
+        "proc-exec" => Ok(EffOp::ProcExec),
+        "sql-exec" => Ok(EffOp::SqlExec),
+        "sql-query" => Ok(EffOp::SqlQuery),
+        "http-serve" => Ok(EffOp::HttpServe),
         other => Err(err_at(sexpr, format!("Unknown effect operation '{other}'"))),
+    }
+}
+
+fn parse_bool_atom(sexpr: &SExpr) -> Result<bool, ParseError> {
+    match expect_atom(sexpr)? {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(err_at(sexpr, format!("Expected 'true' or 'false', got '{other}'"))),
     }
 }
 
@@ -642,6 +710,97 @@ fn parse_cap_type(sexpr: &SExpr) -> Result<CapType, ParseError> {
                 max_uses,
             })
         }
+        "CliCap" => {
+            if items.len() != 7
+                || expect_atom(&items[1])? != ":allow-env"
+                || expect_atom(&items[3])? != ":allow-args"
+                || expect_atom(&items[5])? != ":allow-stdio"
+            {
+                return Err(err_at(
+                    sexpr,
+                    "Expected (CliCap :allow-env (\"VAR\"*) :allow-args true|false :allow-stdio true|false)",
+                ));
+            }
+            let mut allow_env = Vec::new();
+            for e in expect_list(&items[2])? {
+                allow_env.push(expect_str(e)?.to_string());
+            }
+            let allow_args = parse_bool_atom(&items[4])?;
+            let allow_stdio = parse_bool_atom(&items[6])?;
+            Ok(CapType::CliCap {
+                allow_env,
+                allow_args,
+                allow_stdio,
+            })
+        }
+        "ProcCap" => {
+            if items.len() != 3 || expect_atom(&items[1])? != ":bins" {
+                return Err(err_at(sexpr, "Expected (ProcCap :bins (\"git\" ...))"));
+            }
+            let bin_items = expect_list(&items[2])?;
+            if bin_items.is_empty() {
+                return Err(err_at(&items[2], "ProcCap :bins list cannot be empty"));
+            }
+            let mut bins = Vec::new();
+            for b in bin_items {
+                bins.push(expect_str(b)?.to_string());
+            }
+            Ok(CapType::ProcCap { bins })
+        }
+        "SqlCap" => {
+            if items.len() != 7
+                || expect_atom(&items[1])? != ":db"
+                || expect_atom(&items[3])? != ":tables"
+                || expect_atom(&items[5])? != ":mode"
+            {
+                return Err(err_at(
+                    sexpr,
+                    "Expected (SqlCap :db \"...\" :tables (\"t1\"+) :mode \"r\"|\"w\"|\"rw\")",
+                ));
+            }
+            let db = expect_str(&items[2])?.to_string();
+            let table_items = expect_list(&items[4])?;
+            if table_items.is_empty() {
+                return Err(err_at(&items[4], "SqlCap :tables list cannot be empty"));
+            }
+            let mut tables = Vec::new();
+            for t in table_items {
+                tables.push(expect_str(t)?.to_string());
+            }
+            let mode = match expect_str(&items[6])? {
+                "r" => FsMode::Read,
+                "w" => FsMode::Write,
+                "rw" => FsMode::ReadWrite,
+                other => {
+                    return Err(err_at(
+                        &items[6],
+                        format!("Invalid SqlCap mode '{other}'; expected 'r', 'w', or 'rw'"),
+                    ))
+                }
+            };
+            Ok(CapType::SqlCap { db, tables, mode })
+        }
+        "HttpServerCap" => {
+            if items.len() != 5
+                || expect_atom(&items[1])? != ":bind"
+                || expect_atom(&items[3])? != ":routes"
+            {
+                return Err(err_at(
+                    sexpr,
+                    "Expected (HttpServerCap :bind \"127.0.0.1:8080\" :routes (\"/health\" ...))",
+                ));
+            }
+            let bind = expect_str(&items[2])?.to_string();
+            let route_items = expect_list(&items[4])?;
+            if route_items.is_empty() {
+                return Err(err_at(&items[4], "HttpServerCap :routes list cannot be empty"));
+            }
+            let mut routes = Vec::new();
+            for r in route_items {
+                routes.push(expect_str(r)?.to_string());
+            }
+            Ok(CapType::HttpServerCap { bind, routes })
+        }
         other => Err(err_at(&items[0], format!("Unknown capability type '{other}'"))),
     }
 }
@@ -651,14 +810,48 @@ fn parse_binop(sexpr: &SExpr) -> Result<BinOp, ParseError> {
         "+" => Ok(BinOp::Add),
         "-" => Ok(BinOp::Sub),
         "*" => Ok(BinOp::Mul),
+        "/" => Ok(BinOp::Div),
+        "%" => Ok(BinOp::Mod),
         "==" => Ok(BinOp::Eq),
         "!=" => Ok(BinOp::Neq),
         "<" => Ok(BinOp::Lt),
         "<=" => Ok(BinOp::Le),
+        ">" => Ok(BinOp::Gt),
+        ">=" => Ok(BinOp::Ge),
         "concat" => Ok(BinOp::Concat),
         "and" => Ok(BinOp::And),
         "or" => Ok(BinOp::Or),
         other => Err(err_at(sexpr, format!("Unknown binary operator '{other}'"))),
+    }
+}
+
+fn parse_stdop(sexpr: &SExpr) -> Result<StdOp, ParseError> {
+    match expect_atom(sexpr)? {
+        "not" => Ok(StdOp::Not),
+        "str-len" => Ok(StdOp::StrLen),
+        "str-contains" => Ok(StdOp::StrContains),
+        "str-starts-with" => Ok(StdOp::StrStartsWith),
+        "str-ends-with" => Ok(StdOp::StrEndsWith),
+        "str-trim" => Ok(StdOp::StrTrim),
+        "str-lower" => Ok(StdOp::StrLower),
+        "str-upper" => Ok(StdOp::StrUpper),
+        "str-split" => Ok(StdOp::StrSplit),
+        "str-replace" => Ok(StdOp::StrReplace),
+        "str-slice" => Ok(StdOp::StrSlice),
+        "int-to-str" => Ok(StdOp::IntToStr),
+        "str-to-int" => Ok(StdOp::StrToInt),
+        "list-len" => Ok(StdOp::ListLen),
+        "list-get" => Ok(StdOp::ListGet),
+        "list-push" => Ok(StdOp::ListPush),
+        "list-join" => Ok(StdOp::ListJoin),
+        "list-contains" => Ok(StdOp::ListContains),
+        "json-get" => Ok(StdOp::JsonGet),
+        "json-obj" => Ok(StdOp::JsonObj),
+        "json-escape" => Ok(StdOp::JsonEscape),
+        "json-array-len" => Ok(StdOp::JsonArrayLen),
+        "json-array-get" => Ok(StdOp::JsonArrayGet),
+        "blake3" => Ok(StdOp::Blake3),
+        other => Err(err_at(sexpr, format!("Unknown stdlib operation '{other}'"))),
     }
 }
 
@@ -814,6 +1007,31 @@ fn parse_expr(sexpr: &SExpr) -> Result<Expr, ParseError> {
                         expr: Box::new(parse_expr(&items[3])?),
                     })
                 }
+                "list" => {
+                    if items.len() < 2 {
+                        return Err(err_at(sexpr, "Expected (list <ElemType> <expr>*)"));
+                    }
+                    let elem_ty = parse_base_type(&items[1])?;
+                    let mut elems = Vec::new();
+                    for item in &items[2..] {
+                        elems.push(parse_expr(item)?);
+                    }
+                    Ok(Expr::List {
+                        elem_ty,
+                        items: elems,
+                    })
+                }
+                "std" => {
+                    if items.len() < 2 {
+                        return Err(err_at(sexpr, "Expected (std <op> <arg>*)"));
+                    }
+                    let op = parse_stdop(&items[1])?;
+                    let mut args = Vec::new();
+                    for a in &items[2..] {
+                        args.push(parse_expr(a)?);
+                    }
+                    Ok(Expr::Std { op, args })
+                }
                 "perform" => {
                     if items.len() < 3 {
                         return Err(err_at(sexpr, "Expected (perform <Eff> <op> <args>*)"));
@@ -851,6 +1069,24 @@ fn parse_expr(sexpr: &SExpr) -> Result<Expr, ParseError> {
                             approval_cap,
                             requested_cap,
                             reason,
+                        })
+                    } else if eff == Eff::Http && op == EffOp::HttpServe {
+                        if items.len() < 5 {
+                            return Err(err_at(
+                                sexpr,
+                                "Expected (perform Http http-serve <http-cap> <handler-fn> <cap-arg>*)",
+                            ));
+                        }
+                        let cap_var = expect_atom(&items[3])?.to_string();
+                        let handler_fn = expect_atom(&items[4])?.to_string();
+                        let mut handler_caps = Vec::new();
+                        for c in &items[5..] {
+                            handler_caps.push(parse_expr(c)?);
+                        }
+                        Ok(Expr::PerformHttpServe {
+                            cap_var,
+                            handler_fn,
+                            handler_caps,
                         })
                     } else {
                         let mut args = Vec::new();

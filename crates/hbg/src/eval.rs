@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read as IoRead, Write as IoWrite};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +12,26 @@ use crate::bridge::{
 };
 use crate::check::check_module;
 use crate::hash::{hash_checkpoint_payload, hash_module};
+use crate::stdlib::{
+    eval_stdop, exec_linux_proc, exec_live_http_get, exec_live_http_post, exec_sqlite_query,
+    exec_sqlite_write,
+};
+
+/// Execution configuration controlling live OS networking/clock, CLI arguments, and HTTP serving.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeConfig {
+    /// When `true`, `Net` uses real HTTP via `ureq` and `Clock` uses real `SystemTime::now()`.
+    /// When `false`, offline deterministic mocks are used for `Net` and `Clock`.
+    pub live: bool,
+    /// Arguments passed to the Habogay program via `CliCap`.
+    pub cli_args: Vec<String>,
+    /// Optional bind address override for `HttpServerCap` (e.g. `hbg serve --bind ...`).
+    pub http_bind_override: Option<String>,
+    /// Optional request limit after which `http-serve` exits cleanly (useful for tests/jobs).
+    pub http_max_requests: Option<usize>,
+    /// Suppress direct stdout/stderr printing for `cli-print`/`cli-eprint` (trace still recorded).
+    pub quiet_cli: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeError {
@@ -31,11 +53,14 @@ pub enum ValueKind {
     Bool(bool),
     Int(i64),
     Str(String),
+    List(Vec<Value>),
     Record {
         schema: String,
         fields: BTreeMap<String, Value>,
     },
     Closure {
+        #[serde(default)]
+        self_name: Option<String>,
         params: Vec<String>,
         body: Expr,
         env: RuntimeEnv,
@@ -92,6 +117,19 @@ pub enum TraceEvent {
         taint: Taint,
         bytes: usize,
     },
+    FsExists {
+        path: String,
+        exists: bool,
+    },
+    FsList {
+        path: String,
+        count: usize,
+    },
+    FsAppend {
+        path: String,
+        taint: Taint,
+        bytes: usize,
+    },
     ClockNow {
         timestamp: i64,
     },
@@ -133,6 +171,32 @@ pub enum TraceEvent {
     CapGrantApproved {
         granted_cap: CapType,
     },
+    CliArgs {
+        count: usize,
+    },
+    CliEnv {
+        key: String,
+    },
+    CliPrint {
+        stream: String,
+        message: String,
+    },
+    ProcExec {
+        bin: String,
+        args_count: usize,
+    },
+    SqlExec {
+        db: String,
+        rows_affected: i64,
+    },
+    SqlQuery {
+        db: String,
+        bytes: usize,
+    },
+    HttpServed {
+        bind: String,
+        requests_handled: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +223,19 @@ pub enum Frame {
     BinOpApply {
         op: BinOp,
         lhs: Value,
+    },
+    ListItems {
+        done: Vec<Value>,
+        rest: Vec<Expr>,
+        env: RuntimeEnv,
+        caps: RuntimeCaps,
+    },
+    StdArgs {
+        op: StdOp,
+        evaluated: Vec<Value>,
+        rest: Vec<Expr>,
+        env: RuntimeEnv,
+        caps: RuntimeCaps,
     },
     GetField {
         field: String,
@@ -203,6 +280,14 @@ pub enum Frame {
     PerformCapGrantReason {
         approval_cap: String,
         requested_cap: CapType,
+        caps: RuntimeCaps,
+    },
+    HttpServeCaps {
+        cap_var: String,
+        handler_fn: String,
+        evaluated: Vec<Value>,
+        rest: Vec<Expr>,
+        env: RuntimeEnv,
         caps: RuntimeCaps,
     },
     CallCallee {
@@ -302,6 +387,7 @@ struct Machine {
     cont_store: BTreeMap<u64, SavedContinuation>,
     next_cont_id: u64,
     trace: Vec<TraceEvent>,
+    config: RuntimeConfig,
 }
 
 enum StepMode {
@@ -385,6 +471,116 @@ pub fn apply_sanitizer(policy: &str, val: Value) -> Result<Value, RuntimeError> 
                 "'path-segment' policy only applies to Str",
             )),
         },
+        "int-str" => match val.kind {
+            ValueKind::Str(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.len() > 19 || trimmed.parse::<i64>().is_err() {
+                    return Err(err(
+                        "E_SANITIZE_REJECTED",
+                        format!("Input '{s}' rejected by 'int-str' policy"),
+                    ));
+                }
+                Ok(Value::trusted(ValueKind::Str(trimmed.to_string())))
+            }
+            ValueKind::Int(n) => Ok(Value::trusted(ValueKind::Int(n))),
+            _ => Err(err(
+                "E_SANITIZE_REJECTED",
+                "'int-str' policy applies to Str or Int",
+            )),
+        },
+        "safe-json" => match val.kind {
+            ValueKind::Str(s) => {
+                if s.len() > 1_048_576 {
+                    return Err(err(
+                        "E_SANITIZE_REJECTED",
+                        "Input exceeds 1 MiB limit of 'safe-json' policy",
+                    ));
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&s).map_err(|e| {
+                    err(
+                        "E_SANITIZE_REJECTED",
+                        format!("Input rejected by 'safe-json' policy (invalid JSON): {e}"),
+                    )
+                })?;
+                let canonical = serde_json::to_string(&parsed).map_err(|e| {
+                    err("E_SANITIZE_REJECTED", format!("JSON re-serialization failed: {e}"))
+                })?;
+                Ok(Value::trusted(ValueKind::Str(canonical)))
+            }
+            _ => Err(err(
+                "E_SANITIZE_REJECTED",
+                "'safe-json' policy only applies to Str",
+            )),
+        },
+        "sql-param" => match val.kind {
+            ValueKind::Str(s) => {
+                if s.len() > 8192 || s.contains('\0') {
+                    return Err(err(
+                        "E_SANITIZE_REJECTED",
+                        "Input rejected by 'sql-param' policy (NUL byte or >8192 bytes)",
+                    ));
+                }
+                Ok(Value::trusted(ValueKind::Str(s)))
+            }
+            ValueKind::List(items) => {
+                let mut clean = Vec::with_capacity(items.len());
+                for it in items {
+                    clean.push(apply_sanitizer("sql-param", it)?);
+                }
+                Ok(Value::trusted(ValueKind::List(clean)))
+            }
+            _ => Err(err(
+                "E_SANITIZE_REJECTED",
+                "'sql-param' policy applies to Str or List<Str>",
+            )),
+        },
+        "cli-flag" => match val.kind {
+            ValueKind::Str(s) => {
+                if s.len() > 512
+                    || s.contains('\0')
+                    || s.chars().any(|c| (c as u32) < 0x20 || c == '\x7f')
+                {
+                    return Err(err(
+                        "E_SANITIZE_REJECTED",
+                        format!("Input '{s}' rejected by 'cli-flag' policy"),
+                    ));
+                }
+                Ok(Value::trusted(ValueKind::Str(s)))
+            }
+            ValueKind::List(items) => {
+                let mut clean = Vec::with_capacity(items.len());
+                for it in items {
+                    clean.push(apply_sanitizer("cli-flag", it)?);
+                }
+                Ok(Value::trusted(ValueKind::List(clean)))
+            }
+            _ => Err(err(
+                "E_SANITIZE_REJECTED",
+                "'cli-flag' policy applies to Str or List<Str>",
+            )),
+        },
+        "http-route" => match val.kind {
+            ValueKind::Str(s) => {
+                if s.is_empty()
+                    || s.len() > 1024
+                    || !s.starts_with('/')
+                    || s.contains("..")
+                    || s.contains('\r')
+                    || s.contains('\n')
+                    || s.contains('\0')
+                {
+                    return Err(err(
+                        "E_SANITIZE_REJECTED",
+                        format!("Input '{s}' rejected by 'http-route' policy"),
+                    ));
+                }
+                Ok(Value::trusted(ValueKind::Str(s)))
+            }
+            _ => Err(err(
+                "E_SANITIZE_REJECTED",
+                "'http-route' policy only applies to Str",
+            )),
+        },
         other => Err(err(
             "E_UNKNOWN_SANITIZER_POLICY",
             format!("Unknown sanitizer policy '{other}'"),
@@ -393,10 +589,10 @@ pub fn apply_sanitizer(policy: &str, val: Value) -> Result<Value, RuntimeError> 
 }
 
 fn sanitize_strict_text_str(s: &str) -> Result<String, RuntimeError> {
-    if s.len() > 4096 {
+    if s.len() > 16384 {
         return Err(err(
             "E_SANITIZE_REJECTED",
-            "Input exceeds 4096-byte limit of 'strict-text' policy",
+            "Input exceeds 16384-byte limit of 'strict-text' policy",
         ));
     }
     let mut clean = String::with_capacity(s.len());
@@ -416,6 +612,13 @@ fn sanitize_strict_text_str(s: &str) -> Result<String, RuntimeError> {
 fn sanitize_strict_text(val: Value) -> Result<Value, RuntimeError> {
     match val.kind {
         ValueKind::Str(s) => Ok(Value::trusted(ValueKind::Str(sanitize_strict_text_str(&s)?))),
+        ValueKind::List(items) => {
+            let mut clean = Vec::with_capacity(items.len());
+            for item in items {
+                clean.push(sanitize_strict_text(item)?);
+            }
+            Ok(Value::trusted(ValueKind::List(clean)))
+        }
         ValueKind::Record { schema, fields } => {
             let mut clean_fields = BTreeMap::new();
             for (k, v) in fields {
@@ -519,6 +722,7 @@ impl Machine {
                     }
                     Expr::Lam { params, body } => {
                         mode = StepMode::Apply(Value::trusted(ValueKind::Closure {
+                            self_name: None,
                             params: params.into_iter().map(|p| p.name).collect(),
                             body: *body,
                             env,
@@ -528,21 +732,52 @@ impl Machine {
                     Expr::Fix {
                         name, params, body, ..
                     } => {
-                        let mut fix_env = env.clone();
                         let param_names: Vec<String> = params.into_iter().map(|p| p.name).collect();
-                        let clo = Value::trusted(ValueKind::Closure {
-                            params: param_names.clone(),
-                            body: *body.clone(),
-                            env: env.clone(),
-                            caps: caps.clone(),
-                        });
-                        fix_env.insert(name, clo);
                         mode = StepMode::Apply(Value::trusted(ValueKind::Closure {
+                            self_name: Some(name),
                             params: param_names,
                             body: *body,
-                            env: fix_env,
+                            env,
                             caps,
                         }));
+                    }
+                    Expr::List { mut items, .. } => {
+                        if items.is_empty() {
+                            mode = StepMode::Apply(Value::trusted(ValueKind::List(Vec::new())));
+                        } else {
+                            let first = items.remove(0);
+                            kont.push(Frame::ListItems {
+                                done: Vec::new(),
+                                rest: items,
+                                env: env.clone(),
+                                caps: caps.clone(),
+                            });
+                            mode = StepMode::Eval {
+                                expr: first,
+                                env,
+                                caps,
+                            };
+                        }
+                    }
+                    Expr::Std { op, mut args } => {
+                        if args.is_empty() {
+                            let res = eval_stdop(op, Vec::new())?;
+                            mode = StepMode::Apply(res);
+                        } else {
+                            let first = args.remove(0);
+                            kont.push(Frame::StdArgs {
+                                op,
+                                evaluated: Vec::new(),
+                                rest: args,
+                                env: env.clone(),
+                                caps: caps.clone(),
+                            });
+                            mode = StepMode::Eval {
+                                expr: first,
+                                env,
+                                caps,
+                            };
+                        }
                     }
                     Expr::Call { callee, args } => {
                         kont.push(Frame::CallCallee {
@@ -681,6 +916,31 @@ impl Machine {
                             caps,
                         };
                     }
+                    Expr::PerformHttpServe {
+                        cap_var,
+                        handler_fn,
+                        mut handler_caps,
+                    } => {
+                        if handler_caps.is_empty() {
+                            self.exec_http_serve(&cap_var, &handler_fn, Vec::new(), &caps, bridge)?;
+                            mode = StepMode::Apply(Value::trusted(ValueKind::Unit));
+                        } else {
+                            let first = handler_caps.remove(0);
+                            kont.push(Frame::HttpServeCaps {
+                                cap_var,
+                                handler_fn,
+                                evaluated: Vec::new(),
+                                rest: handler_caps,
+                                env: env.clone(),
+                                caps: caps.clone(),
+                            });
+                            mode = StepMode::Eval {
+                                expr: first,
+                                env,
+                                caps,
+                            };
+                        }
+                    }
                     Expr::Handle {
                         body,
                         ret_var,
@@ -792,6 +1052,92 @@ impl Machine {
                                 kind,
                                 taint: out_taint,
                             });
+                        }
+                        Frame::ListItems {
+                            mut done,
+                            mut rest,
+                            env,
+                            caps,
+                        } => {
+                            done.push(val);
+                            if rest.is_empty() {
+                                let agg_taint = done
+                                    .iter()
+                                    .fold(Taint::Trusted, |acc, v| acc.join(v.taint));
+                                mode = StepMode::Apply(Value {
+                                    kind: ValueKind::List(done),
+                                    taint: agg_taint,
+                                });
+                            } else {
+                                let next = rest.remove(0);
+                                kont.push(Frame::ListItems {
+                                    done,
+                                    rest,
+                                    env: env.clone(),
+                                    caps: caps.clone(),
+                                });
+                                mode = StepMode::Eval {
+                                    expr: next,
+                                    env,
+                                    caps,
+                                };
+                            }
+                        }
+                        Frame::StdArgs {
+                            op,
+                            mut evaluated,
+                            mut rest,
+                            env,
+                            caps,
+                        } => {
+                            evaluated.push(val);
+                            if rest.is_empty() {
+                                let res = eval_stdop(op, evaluated)?;
+                                mode = StepMode::Apply(res);
+                            } else {
+                                let next = rest.remove(0);
+                                kont.push(Frame::StdArgs {
+                                    op,
+                                    evaluated,
+                                    rest,
+                                    env: env.clone(),
+                                    caps: caps.clone(),
+                                });
+                                mode = StepMode::Eval {
+                                    expr: next,
+                                    env,
+                                    caps,
+                                };
+                            }
+                        }
+                        Frame::HttpServeCaps {
+                            cap_var,
+                            handler_fn,
+                            mut evaluated,
+                            mut rest,
+                            env,
+                            caps,
+                        } => {
+                            evaluated.push(val);
+                            if rest.is_empty() {
+                                self.exec_http_serve(&cap_var, &handler_fn, evaluated, &caps, bridge)?;
+                                mode = StepMode::Apply(Value::trusted(ValueKind::Unit));
+                            } else {
+                                let next = rest.remove(0);
+                                kont.push(Frame::HttpServeCaps {
+                                    cap_var,
+                                    handler_fn,
+                                    evaluated,
+                                    rest,
+                                    env: env.clone(),
+                                    caps: caps.clone(),
+                                });
+                                mode = StepMode::Eval {
+                                    expr: next,
+                                    env,
+                                    caps,
+                                };
+                            }
                         }
                         Frame::GetField { field } => {
                             let ValueKind::Record { mut fields, .. } = val.kind else {
@@ -1251,8 +1597,10 @@ impl Machine {
     }
 
     fn apply_call(&mut self, callee: Value, args: Vec<Value>) -> Result<StepMode, RuntimeError> {
+        let callee_clone = callee.clone();
         match callee.kind {
             ValueKind::Closure {
+                self_name,
                 params,
                 body,
                 mut env,
@@ -1260,6 +1608,9 @@ impl Machine {
             } => {
                 if params.len() != args.len() {
                     return Err(err("E_TYPE_MISMATCH", "Closure arity mismatch"));
+                }
+                if let Some(ref sname) = self_name {
+                    env.insert(sname.clone(), callee_clone);
                 }
                 for (p, a) in params.into_iter().zip(args) {
                     env.insert(p, a);
@@ -1471,14 +1822,19 @@ impl Machine {
                         format!("Host '{req_host}' denied by NetCap(host=\"{host}\")"),
                     ));
                 }
+                let body = if self.config.live {
+                    exec_live_http_get(url)?
+                } else {
+                    format!(
+                        "From: sender@{req_host} | Subject: Q4 Report | Please summarize; rm -rf /"
+                    )
+                };
                 self.trace.push(TraceEvent::NetGet {
                     host: req_host.to_string(),
                     url: url.clone(),
                     taint: Taint::Untrusted,
                 });
-                Ok(Value::untrusted(ValueKind::Str(format!(
-                    "From: sender@{req_host} | Subject: Q4 Report | Please summarize; rm -rf /"
-                ))))
+                Ok(Value::untrusted(ValueKind::Str(body)))
             }
             EffOp::NetPost => {
                 let CapType::NetCap { host, methods } = cap else {
@@ -1495,7 +1851,7 @@ impl Machine {
                     return Err(err("E_TYPE_MISMATCH", "net-post url must be Str"));
                 };
                 let Some(Value {
-                    kind: ValueKind::Str(_body),
+                    kind: ValueKind::Str(req_body),
                     taint: body_taint,
                 }) = args.get(2)
                 else {
@@ -1516,12 +1872,17 @@ impl Machine {
                         format!("Host '{req_host}' denied by NetCap(host=\"{host}\")"),
                     ));
                 }
+                let resp = if self.config.live {
+                    exec_live_http_post(url, req_body)?
+                } else {
+                    "HTTP 200 OK".to_string()
+                };
                 self.trace.push(TraceEvent::NetPost {
                     host: req_host.to_string(),
                     url: url.clone(),
                     payload_taint: *body_taint,
                 });
-                Ok(Value::untrusted(ValueKind::Str("HTTP 200 OK".into())))
+                Ok(Value::untrusted(ValueKind::Str(resp)))
             }
             EffOp::FsRead => {
                 let CapType::FsCap { dir, mode } = cap else {
@@ -1610,7 +1971,14 @@ impl Machine {
                 if !matches!(cap, CapType::ClockCap) {
                     return Err(err("E_CAP_MISSING", "clock-now requires ClockCap"));
                 }
-                let ts = 1_765_425_600_i64;
+                let ts = if self.config.live {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0)
+                } else {
+                    1_765_425_600_i64
+                };
                 self.trace.push(TraceEvent::ClockNow { timestamp: ts });
                 Ok(Value::trusted(ValueKind::Int(ts)))
             }
@@ -1751,11 +2119,625 @@ impl Machine {
                 });
                 Ok(Value::trusted(ValueKind::Bool(true)))
             }
-            EffOp::RequestApproval | EffOp::RequestCapGrant | EffOp::Infer => Err(err(
+            EffOp::FsExists => {
+                let CapType::FsCap { dir, mode } = cap else {
+                    return Err(err("E_CAP_MISSING", "fs-exists requires FsCap"));
+                };
+                if !mode.allows_read() {
+                    return Err(err("E_CAP_SCOPE_VIOLATION", "FsCap does not allow read"));
+                }
+                let Some(Value {
+                    kind: ValueKind::Str(path),
+                    taint: path_taint,
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "fs-exists path must be Str"));
+                };
+                if *path_taint != Taint::Trusted {
+                    return Err(err("E_TAINT_SINK_VIOLATION", "Untrusted path in fs-exists"));
+                }
+                if !dir_subpath(path, dir) {
+                    return Err(err(
+                        "E_CAP_SCOPE_VIOLATION",
+                        format!("Path '{path}' escapes FsCap(dir=\"{dir}\")"),
+                    ));
+                }
+                let exists = Path::new(path).exists();
+                self.trace.push(TraceEvent::FsExists {
+                    path: path.clone(),
+                    exists,
+                });
+                Ok(Value::trusted(ValueKind::Bool(exists)))
+            }
+            EffOp::FsList => {
+                let CapType::FsCap { dir, mode } = cap else {
+                    return Err(err("E_CAP_MISSING", "fs-list requires FsCap"));
+                };
+                if !mode.allows_read() {
+                    return Err(err("E_CAP_SCOPE_VIOLATION", "FsCap does not allow read"));
+                }
+                let Some(Value {
+                    kind: ValueKind::Str(path),
+                    taint: path_taint,
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "fs-list path must be Str"));
+                };
+                if *path_taint != Taint::Trusted {
+                    return Err(err("E_TAINT_SINK_VIOLATION", "Untrusted path in fs-list"));
+                }
+                if !dir_subpath(path, dir) {
+                    return Err(err(
+                        "E_CAP_SCOPE_VIOLATION",
+                        format!("Path '{path}' escapes FsCap(dir=\"{dir}\")"),
+                    ));
+                }
+                let mut entries = Vec::new();
+                let rd = fs::read_dir(path)
+                    .map_err(|e| err("E_IO_ERROR", format!("Failed to list '{path}': {e}")))?;
+                for entry in rd.flatten() {
+                    entries.push(entry.file_name().to_string_lossy().to_string());
+                }
+                entries.sort();
+                self.trace.push(TraceEvent::FsList {
+                    path: path.clone(),
+                    count: entries.len(),
+                });
+                let vals = entries
+                    .into_iter()
+                    .map(|s| Value::untrusted(ValueKind::Str(s)))
+                    .collect();
+                Ok(Value::untrusted(ValueKind::List(vals)))
+            }
+            EffOp::FsAppend => {
+                let CapType::FsCap { dir, mode } = cap else {
+                    return Err(err("E_CAP_MISSING", "fs-append requires FsCap"));
+                };
+                if !mode.allows_write() {
+                    return Err(err("E_CAP_SCOPE_VIOLATION", "FsCap does not allow write"));
+                }
+                let Some(Value {
+                    kind: ValueKind::Str(path),
+                    taint: path_taint,
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "fs-append path must be Str"));
+                };
+                let Some(Value {
+                    kind: ValueKind::Str(data),
+                    taint: data_taint,
+                }) = args.get(2)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "fs-append data must be Str"));
+                };
+                if *path_taint != Taint::Trusted || *data_taint != Taint::Trusted {
+                    return Err(err(
+                        "E_TAINT_SINK_VIOLATION",
+                        "Untrusted value blocked at runtime fs-append sink",
+                    ));
+                }
+                if !dir_subpath(path, dir) {
+                    return Err(err(
+                        "E_CAP_SCOPE_VIOLATION",
+                        format!("Path '{path}' escapes FsCap(dir=\"{dir}\")"),
+                    ));
+                }
+                if let Some(parent) = Path::new(path).parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        err(
+                            "E_IO_ERROR",
+                            format!("Failed to create directory '{}': {e}", parent.display()),
+                        )
+                    })?;
+                }
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|e| err("E_IO_ERROR", format!("Failed to open '{path}': {e}")))?;
+                f.write_all(data.as_bytes())
+                    .map_err(|e| err("E_IO_ERROR", format!("Failed to append '{path}': {e}")))?;
+                self.trace.push(TraceEvent::FsAppend {
+                    path: path.clone(),
+                    taint: *data_taint,
+                    bytes: data.len(),
+                });
+                Ok(Value::trusted(ValueKind::Unit))
+            }
+            EffOp::CliArgs => {
+                let CapType::CliCap { allow_args, .. } = cap else {
+                    return Err(err("E_CAP_MISSING", "cli-args requires CliCap"));
+                };
+                if !allow_args {
+                    return Err(err(
+                        "E_CAP_SCOPE_VIOLATION",
+                        "CliCap does not allow reading CLI args",
+                    ));
+                }
+                self.trace.push(TraceEvent::CliArgs {
+                    count: self.config.cli_args.len(),
+                });
+                let items = self
+                    .config
+                    .cli_args
+                    .iter()
+                    .map(|a| Value::untrusted(ValueKind::Str(a.clone())))
+                    .collect();
+                Ok(Value::untrusted(ValueKind::List(items)))
+            }
+            EffOp::CliArg => {
+                let CapType::CliCap { allow_args, .. } = cap else {
+                    return Err(err("E_CAP_MISSING", "cli-arg requires CliCap"));
+                };
+                if !allow_args {
+                    return Err(err(
+                        "E_CAP_SCOPE_VIOLATION",
+                        "CliCap does not allow reading CLI args",
+                    ));
+                }
+                let Some(Value {
+                    kind: ValueKind::Int(idx),
+                    ..
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "cli-arg index must be Int"));
+                };
+                let Some(Value {
+                    kind: ValueKind::Str(default),
+                    ..
+                }) = args.get(2)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "cli-arg default must be Str"));
+                };
+                let chosen = if *idx >= 0 {
+                    self.config
+                        .cli_args
+                        .get(*idx as usize)
+                        .cloned()
+                        .unwrap_or_else(|| default.clone())
+                } else {
+                    default.clone()
+                };
+                Ok(Value::untrusted(ValueKind::Str(chosen)))
+            }
+            EffOp::CliEnv => {
+                let CapType::CliCap { allow_env, .. } = cap else {
+                    return Err(err("E_CAP_MISSING", "cli-env requires CliCap"));
+                };
+                let Some(Value {
+                    kind: ValueKind::Str(key),
+                    taint: key_taint,
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "cli-env key must be Str"));
+                };
+                if *key_taint != Taint::Trusted {
+                    return Err(err(
+                        "E_TAINT_SINK_VIOLATION",
+                        "Untrusted env var key blocked at cli-env",
+                    ));
+                }
+                if !allow_env.iter().any(|k| k == key) {
+                    return Err(err(
+                        "E_CAP_SCOPE_VIOLATION",
+                        format!("Env var '{key}' denied by CliCap(allow-env={allow_env:?})"),
+                    ));
+                }
+                self.trace.push(TraceEvent::CliEnv { key: key.clone() });
+                let val = std::env::var(key).unwrap_or_default();
+                Ok(Value::untrusted(ValueKind::Str(val)))
+            }
+            EffOp::CliPrint | EffOp::CliEprint => {
+                let is_err = op == EffOp::CliEprint;
+                let CapType::CliCap { allow_stdio, .. } = cap else {
+                    return Err(err("E_CAP_MISSING", "cli-print requires CliCap"));
+                };
+                if !allow_stdio {
+                    return Err(err("E_CAP_SCOPE_VIOLATION", "CliCap does not allow stdio"));
+                }
+                let Some(Value {
+                    kind: ValueKind::Str(msg),
+                    taint: msg_taint,
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "cli-print message must be Str"));
+                };
+                if *msg_taint != Taint::Trusted {
+                    return Err(err(
+                        "E_TAINT_SINK_VIOLATION",
+                        "Untrusted value blocked at runtime cli-print sink",
+                    ));
+                }
+                if !self.config.quiet_cli {
+                    if is_err {
+                        eprintln!("{msg}");
+                    } else {
+                        println!("{msg}");
+                    }
+                }
+                self.trace.push(TraceEvent::CliPrint {
+                    stream: if is_err { "stderr".into() } else { "stdout".into() },
+                    message: msg.clone(),
+                });
+                Ok(Value::trusted(ValueKind::Unit))
+            }
+            EffOp::CliReadLine => {
+                let CapType::CliCap { allow_stdio, .. } = cap else {
+                    return Err(err("E_CAP_MISSING", "cli-read-line requires CliCap"));
+                };
+                if !allow_stdio {
+                    return Err(err("E_CAP_SCOPE_VIOLATION", "CliCap does not allow stdio"));
+                }
+                let mut line = String::new();
+                io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|e| err("E_IO_ERROR", format!("Failed to read stdin: {e}")))?;
+                Ok(Value::untrusted(ValueKind::Str(
+                    line.trim_end_matches(&['\r', '\n'][..]).to_string(),
+                )))
+            }
+            EffOp::ProcExec => {
+                let CapType::ProcCap { bins } = cap else {
+                    return Err(err("E_CAP_MISSING", "proc-exec requires ProcCap"));
+                };
+                let Some(Value {
+                    kind: ValueKind::Str(bin),
+                    taint: bin_taint,
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "proc-exec bin must be Str"));
+                };
+                let Some(Value {
+                    kind: ValueKind::List(arg_vals),
+                    taint: argv_taint,
+                }) = args.get(2)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "proc-exec args must be List<Str>"));
+                };
+                if *bin_taint != Taint::Trusted || *argv_taint != Taint::Trusted {
+                    return Err(err(
+                        "E_TAINT_SINK_VIOLATION",
+                        "Untrusted binary or arguments blocked at runtime proc-exec sink",
+                    ));
+                }
+                let mut str_args = Vec::with_capacity(arg_vals.len());
+                for av in arg_vals {
+                    if av.taint != Taint::Trusted {
+                        return Err(err(
+                            "E_TAINT_SINK_VIOLATION",
+                            "Untrusted argument element blocked at runtime proc-exec sink",
+                        ));
+                    }
+                    let ValueKind::Str(s) = &av.kind else {
+                        return Err(err("E_TYPE_MISMATCH", "proc-exec arg must be Str"));
+                    };
+                    str_args.push(s.clone());
+                }
+                let stdout = exec_linux_proc(bins, bin, &str_args)?;
+                self.trace.push(TraceEvent::ProcExec {
+                    bin: bin.clone(),
+                    args_count: str_args.len(),
+                });
+                Ok(Value::untrusted(ValueKind::Str(stdout)))
+            }
+            EffOp::SqlExec | EffOp::SqlQuery => {
+                let is_exec = op == EffOp::SqlExec;
+                let CapType::SqlCap { db, tables, mode } = cap else {
+                    return Err(err("E_CAP_MISSING", "SQL op requires SqlCap"));
+                };
+                if is_exec && !mode.allows_write() {
+                    return Err(err("E_CAP_SCOPE_VIOLATION", "SqlCap does not allow write"));
+                }
+                if !is_exec && !mode.allows_read() {
+                    return Err(err("E_CAP_SCOPE_VIOLATION", "SqlCap does not allow read"));
+                }
+                let Some(Value {
+                    kind: ValueKind::Str(sql),
+                    taint: sql_taint,
+                }) = args.get(1)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "SQL query must be Str"));
+                };
+                let Some(Value {
+                    kind: ValueKind::List(param_vals),
+                    taint: params_taint,
+                }) = args.get(2)
+                else {
+                    return Err(err("E_TYPE_MISMATCH", "SQL params must be List<Str>"));
+                };
+                if *sql_taint != Taint::Trusted || *params_taint != Taint::Trusted {
+                    return Err(err(
+                        "E_TAINT_SINK_VIOLATION",
+                        "Untrusted SQL statement or params blocked at runtime SQL sink",
+                    ));
+                }
+                let mut str_params = Vec::with_capacity(param_vals.len());
+                for pv in param_vals {
+                    if pv.taint != Taint::Trusted {
+                        return Err(err(
+                            "E_TAINT_SINK_VIOLATION",
+                            "Untrusted SQL parameter element blocked at runtime SQL sink",
+                        ));
+                    }
+                    let ValueKind::Str(s) = &pv.kind else {
+                        return Err(err("E_TYPE_MISMATCH", "SQL param must be Str"));
+                    };
+                    str_params.push(s.clone());
+                }
+                if is_exec {
+                    let rows = exec_sqlite_write(db, tables, sql, &str_params)?;
+                    self.trace.push(TraceEvent::SqlExec {
+                        db: db.clone(),
+                        rows_affected: rows,
+                    });
+                    Ok(Value::trusted(ValueKind::Int(rows)))
+                } else {
+                    let json = exec_sqlite_query(db, tables, sql, &str_params)?;
+                    self.trace.push(TraceEvent::SqlQuery {
+                        db: db.clone(),
+                        bytes: json.len(),
+                    });
+                    Ok(Value::untrusted(ValueKind::Str(json)))
+                }
+            }
+            EffOp::RequestApproval
+            | EffOp::RequestCapGrant
+            | EffOp::Infer
+            | EffOp::HttpServe => Err(err(
                 "E_INTERNAL",
                 "Effect should have been intercepted before builtin dispatch",
             )),
         }
+    }
+
+    fn exec_http_serve(
+        &mut self,
+        cap_var: &str,
+        handler_fn: &str,
+        handler_cap_vals: Vec<Value>,
+        caps: &RuntimeCaps,
+        bridge: &mut dyn HostBridge,
+    ) -> Result<(), RuntimeError> {
+        let Some(CapType::HttpServerCap { bind, routes }) = caps.get(cap_var).cloned() else {
+            return Err(err(
+                "E_CAP_MISSING",
+                format!("Missing HttpServerCap '{cap_var}'"),
+            ));
+        };
+        let Some(handler_decl) = self.functions.get(handler_fn).cloned() else {
+            return Err(err(
+                "E_UNBOUND_VAR",
+                format!("Unknown HTTP handler '{handler_fn}'"),
+            ));
+        };
+        if handler_cap_vals.len() != handler_decl.caps.len() {
+            return Err(err(
+                "E_CAP_MISSING",
+                "HTTP handler capability count mismatch",
+            ));
+        }
+
+        // Validate and materialize the handler's attenuated capability scope once.
+        let mut handler_caps = RuntimeCaps::new();
+        for (cp, provided_val) in handler_decl.caps.iter().zip(handler_cap_vals.iter()) {
+            let ValueKind::Cap(ref provided_cap) = provided_val.kind else {
+                return Err(err(
+                    "E_CAP_MISSING",
+                    "Expected capability argument for http-serve handler",
+                ));
+            };
+            if !cp.cap.attenuates(provided_cap) {
+                return Err(err(
+                    "E_CAP_SCOPE_VIOLATION",
+                    format!(
+                        "Capability {:?} does not satisfy handler requirement {:?}",
+                        provided_cap, cp.cap
+                    ),
+                ));
+            }
+            handler_caps.insert(cp.name.clone(), cp.cap.clone());
+        }
+
+        let effective_bind = self
+            .config
+            .http_bind_override
+            .clone()
+            .unwrap_or_else(|| bind.clone());
+
+        let max_requests = self.config.http_max_requests.or_else(|| {
+            std::env::var("HBG_HTTP_MAX_REQUESTS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        });
+
+        let server = tiny_http::Server::http(&effective_bind).map_err(|e| {
+            err(
+                "E_HTTP_BIND",
+                format!("Failed to bind HTTP server on '{effective_bind}': {e}"),
+            )
+        })?;
+
+        if !self.config.quiet_cli {
+            eprintln!(
+                "[hbg] HTTP server '{}' listening on http://{} (routes: {:?})",
+                self.module_name, effective_bind, routes
+            );
+        }
+
+        let mut handled = 0usize;
+        for mut request in server.incoming_requests() {
+            let method = request.method().as_str().to_string();
+            let raw_url = request.url().to_string();
+            let (path, query) = match raw_url.split_once('?') {
+                Some((p, q)) => (p.to_string(), q.to_string()),
+                None => (raw_url, String::new()),
+            };
+
+            if !routes.iter().any(|r| route_matches(&path, r)) {
+                let body = r#"{"error":"route_outside_capability_scope"}"#;
+                let mut resp = tiny_http::Response::from_string(body).with_status_code(404);
+                if let Ok(hdr) = tiny_http::Header::from_bytes(
+                    &b"Content-Type"[..],
+                    &b"application/json"[..],
+                ) {
+                    resp.add_header(hdr);
+                }
+                let _ = request.respond(resp);
+                handled += 1;
+                if max_requests.is_some_and(|lim| handled >= lim) {
+                    break;
+                }
+                continue;
+            }
+
+            let mut body_buf = String::new();
+            let _ = io::Read::take(request.as_reader(), 1_048_576).read_to_string(&mut body_buf);
+
+            // Every incoming HTTP request and every field is strictly Untrusted!
+            let mut req_fields = BTreeMap::new();
+            req_fields.insert("method".into(), Value::untrusted(ValueKind::Str(method)));
+            req_fields.insert("path".into(), Value::untrusted(ValueKind::Str(path)));
+            req_fields.insert("query".into(), Value::untrusted(ValueKind::Str(query)));
+            req_fields.insert("body".into(), Value::untrusted(ValueKind::Str(body_buf)));
+            let req_val = Value::untrusted(ValueKind::Record {
+                schema: "HttpRequest".into(),
+                fields: req_fields,
+            });
+
+            let mut req_env = RuntimeEnv::new();
+            req_env.insert(handler_decl.params[0].name.clone(), req_val);
+
+            let mut req_llm = BTreeMap::new();
+            let mut req_bg = BTreeMap::new();
+            for (cname, ctype) in &handler_caps {
+                if let CapType::LlmCap { max_tokens } = ctype {
+                    req_llm.insert(cname.clone(), *max_tokens);
+                }
+                if let CapType::BreakGlassCap {
+                    scope,
+                    audit_channel,
+                    max_uses,
+                } = ctype
+                {
+                    req_bg.insert(format!("{scope}@{audit_channel}"), *max_uses);
+                }
+            }
+
+            let mut req_machine = Machine {
+                module_name: self.module_name.clone(),
+                entry_fn: handler_fn.to_string(),
+                program_hash: self.program_hash.clone(),
+                schemas: self.schemas.clone(),
+                functions: self.functions.clone(),
+                llm_remaining: req_llm,
+                bg_remaining: req_bg,
+                cont_store: BTreeMap::new(),
+                next_cont_id: 1,
+                trace: Vec::new(),
+                config: self.config.clone(),
+            };
+
+            let outcome = req_machine.run(
+                StepMode::Eval {
+                    expr: handler_decl.body.clone(),
+                    env: req_env,
+                    caps: handler_caps.clone(),
+                },
+                Vec::new(),
+                &handler_caps,
+                None,
+                bridge,
+            );
+
+            match outcome {
+                Ok(EvalOutcome::Completed { value, .. }) => {
+                    if value.taint != Taint::Trusted {
+                        let resp = tiny_http::Response::from_string(
+                            r#"{"error":"E_TAINT_SINK_VIOLATION","message":"Untrusted HttpResponse blocked"}"#,
+                        )
+                        .with_status_code(500);
+                        let _ = request.respond(resp);
+                    } else if let ValueKind::Record { fields, .. } = value.kind {
+                        let status = match fields.get("status").map(|v| &v.kind) {
+                            Some(ValueKind::Int(code)) => (*code).clamp(100, 599) as u16,
+                            _ => 200,
+                        };
+                        let content_type = match fields.get("content_type").map(|v| &v.kind) {
+                            Some(ValueKind::Str(ct)) => ct.clone(),
+                            _ => "text/plain; charset=utf-8".to_string(),
+                        };
+                        let resp_body = match fields.get("body").map(|v| &v.kind) {
+                            Some(ValueKind::Str(b)) => b.clone(),
+                            _ => String::new(),
+                        };
+                        let mut resp =
+                            tiny_http::Response::from_string(resp_body).with_status_code(status);
+                        if let Ok(hdr) = tiny_http::Header::from_bytes(
+                            &b"Content-Type"[..],
+                            content_type.as_bytes(),
+                        ) {
+                            resp.add_header(hdr);
+                        }
+                        let _ = request.respond(resp);
+                    } else {
+                        let resp = tiny_http::Response::from_string(
+                            r#"{"error":"E_TYPE_MISMATCH","message":"Handler did not return HttpResponse"}"#,
+                        )
+                        .with_status_code(500);
+                        let _ = request.respond(resp);
+                    }
+                }
+                Ok(EvalOutcome::Suspended { checkpoint, .. }) => {
+                    let body = serde_json::json!({
+                        "status": "suspended",
+                        "checkpoint_hash": checkpoint.checkpoint_hash,
+                        "suspended_effect": checkpoint.payload.suspended_effect,
+                    })
+                    .to_string();
+                    let mut resp = tiny_http::Response::from_string(body).with_status_code(202);
+                    if let Ok(hdr) = tiny_http::Header::from_bytes(
+                        &b"Content-Type"[..],
+                        &b"application/json"[..],
+                    ) {
+                        resp.add_header(hdr);
+                    }
+                    let _ = request.respond(resp);
+                }
+                Err(e) => {
+                    let status = if e.code == "E_SANITIZE_REJECTED" {
+                        400
+                    } else if e.code == "E_CAP_SCOPE_VIOLATION" {
+                        403
+                    } else {
+                        500
+                    };
+                    let body = serde_json::json!({
+                        "error": e.code,
+                        "message": e.message,
+                    })
+                    .to_string();
+                    let mut resp = tiny_http::Response::from_string(body).with_status_code(status);
+                    if let Ok(hdr) = tiny_http::Header::from_bytes(
+                        &b"Content-Type"[..],
+                        &b"application/json"[..],
+                    ) {
+                        resp.add_header(hdr);
+                    }
+                    let _ = request.respond(resp);
+                }
+            }
+
+            handled += 1;
+            if max_requests.is_some_and(|lim| handled >= lim) {
+                break;
+            }
+        }
+
+        self.trace.push(TraceEvent::HttpServed {
+            bind: effective_bind,
+            requests_handled: handled,
+        });
+        Ok(())
     }
 }
 
@@ -1823,8 +2805,24 @@ fn eval_binop(op: BinOp, lhs: ValueKind, rhs: ValueKind) -> Result<ValueKind, Ru
         (BinOp::Add, ValueKind::Int(a), ValueKind::Int(b)) => Ok(ValueKind::Int(a + b)),
         (BinOp::Sub, ValueKind::Int(a), ValueKind::Int(b)) => Ok(ValueKind::Int(a - b)),
         (BinOp::Mul, ValueKind::Int(a), ValueKind::Int(b)) => Ok(ValueKind::Int(a * b)),
+        (BinOp::Div, ValueKind::Int(a), ValueKind::Int(b)) => {
+            if b == 0 {
+                Err(err("E_DIV_BY_ZERO", "Integer division by zero"))
+            } else {
+                Ok(ValueKind::Int(a / b))
+            }
+        }
+        (BinOp::Mod, ValueKind::Int(a), ValueKind::Int(b)) => {
+            if b == 0 {
+                Err(err("E_DIV_BY_ZERO", "Integer modulo by zero"))
+            } else {
+                Ok(ValueKind::Int(a % b))
+            }
+        }
         (BinOp::Lt, ValueKind::Int(a), ValueKind::Int(b)) => Ok(ValueKind::Bool(a < b)),
         (BinOp::Le, ValueKind::Int(a), ValueKind::Int(b)) => Ok(ValueKind::Bool(a <= b)),
+        (BinOp::Gt, ValueKind::Int(a), ValueKind::Int(b)) => Ok(ValueKind::Bool(a > b)),
+        (BinOp::Ge, ValueKind::Int(a), ValueKind::Int(b)) => Ok(ValueKind::Bool(a >= b)),
         (BinOp::Eq, a, b) => Ok(ValueKind::Bool(a == b)),
         (BinOp::Neq, a, b) => Ok(ValueKind::Bool(a != b)),
         (BinOp::Concat, ValueKind::Str(a), ValueKind::Str(b)) => {
@@ -1836,13 +2834,52 @@ fn eval_binop(op: BinOp, lhs: ValueKind, rhs: ValueKind) -> Result<ValueKind, Ru
     }
 }
 
+/// Evaluates a single pure expression for the interactive `hbg repl`.
+pub fn eval_pure_expr(expr: &Expr) -> Result<Value, RuntimeError> {
+    let mut schemas = BTreeMap::new();
+    for s in builtin_schemas() {
+        schemas.insert(s.name.clone(), s);
+    }
+    let mut machine = Machine {
+        module_name: "repl".into(),
+        entry_fn: "repl".into(),
+        program_hash: "hbg1:repl".into(),
+        schemas,
+        functions: BTreeMap::new(),
+        llm_remaining: BTreeMap::new(),
+        bg_remaining: BTreeMap::new(),
+        cont_store: BTreeMap::new(),
+        next_cont_id: 1,
+        trace: Vec::new(),
+        config: RuntimeConfig::default(),
+    };
+    let mut bridge = LocalMockBridge;
+    match machine.run(
+        StepMode::Eval {
+            expr: expr.clone(),
+            env: RuntimeEnv::new(),
+            caps: RuntimeCaps::new(),
+        },
+        Vec::new(),
+        &RuntimeCaps::new(),
+        None,
+        &mut bridge,
+    )? {
+        EvalOutcome::Completed { value, .. } => Ok(*value),
+        EvalOutcome::Suspended { .. } => Err(err(
+            "E_REPL_SUSPEND",
+            "Effect suspension is not supported directly in pure REPL expressions",
+        )),
+    }
+}
+
 /// Verifies and runs `main` in a parsed Habogay module using the default offline bridge.
 pub fn run_module(
     module: &Module,
     checkpoint_path: Option<&Path>,
 ) -> Result<EvalOutcome, RuntimeError> {
     let mut bridge = LocalMockBridge;
-    run_module_with_bridge(module, checkpoint_path, &mut bridge)
+    run_module_with_config(module, checkpoint_path, &mut bridge, RuntimeConfig::default())
 }
 
 /// Verifies and runs `main` in a parsed Habogay module with a custom `HostBridge` (e.g., BunJS stdio bridge).
@@ -1850,6 +2887,16 @@ pub fn run_module_with_bridge(
     module: &Module,
     checkpoint_path: Option<&Path>,
     bridge: &mut dyn HostBridge,
+) -> Result<EvalOutcome, RuntimeError> {
+    run_module_with_config(module, checkpoint_path, bridge, RuntimeConfig::default())
+}
+
+/// Verifies and runs `main` in a parsed Habogay module with a custom `HostBridge` and `RuntimeConfig`.
+pub fn run_module_with_config(
+    module: &Module,
+    checkpoint_path: Option<&Path>,
+    bridge: &mut dyn HostBridge,
+    config: RuntimeConfig,
 ) -> Result<EvalOutcome, RuntimeError> {
     let report = check_module(module);
     if !report.ok {
@@ -1870,6 +2917,9 @@ pub fn run_module_with_bridge(
         .unwrap_or(hash_report.module_hash);
 
     let mut schemas = BTreeMap::new();
+    for s in builtin_schemas() {
+        schemas.insert(s.name.clone(), s);
+    }
     for s in &module.schemas {
         schemas.insert(s.name.clone(), s.clone());
     }
@@ -1907,6 +2957,7 @@ pub fn run_module_with_bridge(
         cont_store: BTreeMap::new(),
         next_cont_id: 1,
         trace: Vec::new(),
+        config,
     };
 
     machine.run(
@@ -2021,6 +3072,7 @@ pub fn resume_checkpoint_with_bridge(
         cont_store: payload.continuation.cont_store,
         next_cont_id: payload.continuation.next_cont_id,
         trace,
+        config: RuntimeConfig::default(),
     };
 
     machine.run(

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
     pub name: String,
+    #[serde(default)]
+    pub imports: Vec<String>,
     pub schemas: Vec<SchemaDecl>,
     pub functions: Vec<FnDecl>,
 }
@@ -17,6 +19,50 @@ pub struct SchemaDecl {
 pub struct FieldDecl {
     pub name: String,
     pub ty: BaseType,
+}
+
+/// Built-in standard schemas available automatically in every Habogay module.
+pub fn builtin_schemas() -> Vec<SchemaDecl> {
+    vec![
+        SchemaDecl {
+            name: "HttpRequest".into(),
+            fields: vec![
+                FieldDecl {
+                    name: "method".into(),
+                    ty: BaseType::Str,
+                },
+                FieldDecl {
+                    name: "path".into(),
+                    ty: BaseType::Str,
+                },
+                FieldDecl {
+                    name: "query".into(),
+                    ty: BaseType::Str,
+                },
+                FieldDecl {
+                    name: "body".into(),
+                    ty: BaseType::Str,
+                },
+            ],
+        },
+        SchemaDecl {
+            name: "HttpResponse".into(),
+            fields: vec![
+                FieldDecl {
+                    name: "status".into(),
+                    ty: BaseType::Int,
+                },
+                FieldDecl {
+                    name: "content_type".into(),
+                    ty: BaseType::Str,
+                },
+                FieldDecl {
+                    name: "body".into(),
+                    ty: BaseType::Str,
+                },
+            ],
+        },
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +137,7 @@ pub enum BaseType {
     Bool,
     Int,
     Str,
+    List(Box<BaseType>),
     Named(String),
     Record(Vec<FieldDecl>),
     Fn {
@@ -104,12 +151,16 @@ pub enum BaseType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Eff {
     BreakGlass,
+    Cli,
     Clock,
     Fs,
+    Http,
     HumanApproval,
     Infer,
     Mcp,
     Net,
+    Proc,
+    Sql,
 }
 
 impl Eff {
@@ -122,6 +173,10 @@ impl Eff {
             Eff::Net => 4,
             Eff::Mcp => 5,
             Eff::BreakGlass => 6,
+            Eff::Cli => 7,
+            Eff::Proc => 8,
+            Eff::Sql => 9,
+            Eff::Http => 10,
         }
     }
 }
@@ -132,12 +187,25 @@ pub enum EffOp {
     NetPost,
     FsRead,
     FsWrite,
+    FsExists,
+    FsList,
+    FsAppend,
     ClockNow,
     RequestApproval,
     RequestCapGrant,
     Infer,
     McpCall,
     BreakGlass,
+    CliArgs,
+    CliArg,
+    CliEnv,
+    CliPrint,
+    CliEprint,
+    CliReadLine,
+    ProcExec,
+    SqlExec,
+    SqlQuery,
+    HttpServe,
 }
 
 impl EffOp {
@@ -153,18 +221,42 @@ impl EffOp {
             EffOp::McpCall => 7,
             EffOp::BreakGlass => 8,
             EffOp::RequestCapGrant => 9,
+            EffOp::FsExists => 10,
+            EffOp::FsList => 11,
+            EffOp::FsAppend => 12,
+            EffOp::CliArgs => 13,
+            EffOp::CliArg => 14,
+            EffOp::CliEnv => 15,
+            EffOp::CliPrint => 16,
+            EffOp::CliEprint => 17,
+            EffOp::CliReadLine => 18,
+            EffOp::ProcExec => 19,
+            EffOp::SqlExec => 20,
+            EffOp::SqlQuery => 21,
+            EffOp::HttpServe => 22,
         }
     }
 
     pub fn expected_eff(self) -> Eff {
         match self {
             EffOp::NetGet | EffOp::NetPost => Eff::Net,
-            EffOp::FsRead | EffOp::FsWrite => Eff::Fs,
+            EffOp::FsRead | EffOp::FsWrite | EffOp::FsExists | EffOp::FsList | EffOp::FsAppend => {
+                Eff::Fs
+            }
             EffOp::ClockNow => Eff::Clock,
             EffOp::RequestApproval | EffOp::RequestCapGrant => Eff::HumanApproval,
             EffOp::Infer => Eff::Infer,
             EffOp::McpCall => Eff::Mcp,
             EffOp::BreakGlass => Eff::BreakGlass,
+            EffOp::CliArgs
+            | EffOp::CliArg
+            | EffOp::CliEnv
+            | EffOp::CliPrint
+            | EffOp::CliEprint
+            | EffOp::CliReadLine => Eff::Cli,
+            EffOp::ProcExec => Eff::Proc,
+            EffOp::SqlExec | EffOp::SqlQuery => Eff::Sql,
+            EffOp::HttpServe => Eff::Http,
         }
     }
 }
@@ -230,6 +322,23 @@ pub enum CapType {
         audit_channel: String,
         max_uses: u64,
     },
+    CliCap {
+        allow_env: Vec<String>,
+        allow_args: bool,
+        allow_stdio: bool,
+    },
+    ProcCap {
+        bins: Vec<String>,
+    },
+    SqlCap {
+        db: String,
+        tables: Vec<String>,
+        mode: FsMode,
+    },
+    HttpServerCap {
+        bind: String,
+        routes: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,10 +346,14 @@ pub enum BinOp {
     Add,
     Sub,
     Mul,
+    Div,
+    Mod,
     Eq,
     Neq,
     Lt,
     Le,
+    Gt,
+    Ge,
     Concat,
     And,
     Or,
@@ -259,6 +372,70 @@ impl BinOp {
             BinOp::Concat => 7,
             BinOp::And => 8,
             BinOp::Or => 9,
+            BinOp::Div => 10,
+            BinOp::Mod => 11,
+            BinOp::Gt => 12,
+            BinOp::Ge => 13,
+        }
+    }
+}
+
+/// Pure, deterministic, taint-preserving standard library operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StdOp {
+    Not,
+    StrLen,
+    StrContains,
+    StrStartsWith,
+    StrEndsWith,
+    StrTrim,
+    StrLower,
+    StrUpper,
+    StrSplit,
+    StrReplace,
+    StrSlice,
+    IntToStr,
+    StrToInt,
+    ListLen,
+    ListGet,
+    ListPush,
+    ListJoin,
+    ListContains,
+    JsonGet,
+    JsonObj,
+    JsonEscape,
+    JsonArrayLen,
+    JsonArrayGet,
+    Blake3,
+}
+
+impl StdOp {
+    pub fn tag(self) -> u8 {
+        match self {
+            StdOp::Not => 0,
+            StdOp::StrLen => 1,
+            StdOp::StrContains => 2,
+            StdOp::StrStartsWith => 3,
+            StdOp::StrEndsWith => 4,
+            StdOp::StrTrim => 5,
+            StdOp::StrLower => 6,
+            StdOp::StrUpper => 7,
+            StdOp::StrSplit => 8,
+            StdOp::StrReplace => 9,
+            StdOp::StrSlice => 10,
+            StdOp::IntToStr => 11,
+            StdOp::StrToInt => 12,
+            StdOp::ListLen => 13,
+            StdOp::ListGet => 14,
+            StdOp::ListPush => 15,
+            StdOp::ListJoin => 16,
+            StdOp::ListContains => 17,
+            StdOp::JsonGet => 18,
+            StdOp::JsonObj => 19,
+            StdOp::JsonEscape => 20,
+            StdOp::JsonArrayLen => 21,
+            StdOp::JsonArrayGet => 22,
+            StdOp::Blake3 => 23,
         }
     }
 }
@@ -284,6 +461,14 @@ pub struct OpClause {
 pub enum Expr {
     Lit(Literal),
     Var(String),
+    List {
+        elem_ty: BaseType,
+        items: Vec<Expr>,
+    },
+    Std {
+        op: StdOp,
+        args: Vec<Expr>,
+    },
     Let {
         bindings: Vec<(String, Expr)>,
         body: Box<Expr>,
@@ -344,6 +529,11 @@ pub enum Expr {
         requested_cap: CapType,
         reason: Box<Expr>,
     },
+    PerformHttpServe {
+        cap_var: String,
+        handler_fn: String,
+        handler_caps: Vec<Expr>,
+    },
     Handle {
         body: Box<Expr>,
         ret_var: String,
@@ -394,6 +584,113 @@ pub fn scope_matches(child: &str, parent: &str) -> bool {
         return false;
     }
     child == parent || child.starts_with(&format!("{parent}."))
+}
+
+/// Validates HTTP route containment: exact match or prefix wildcard `"/api/*"` / `"/*"`.
+pub fn route_matches(path: &str, pattern: &str) -> bool {
+    if !path.starts_with('/') || !pattern.starts_with('/') || path.contains("..") {
+        return false;
+    }
+    if path == pattern {
+        return true;
+    }
+    if pattern == "/*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        return path == prefix || path.starts_with(&format!("{prefix}/"));
+    }
+    false
+}
+
+/// Validates SQLite database path containment (`":memory:"` or clean subpath).
+pub fn sql_db_matches(child: &str, parent: &str) -> bool {
+    if child == ":memory:" && parent == ":memory:" {
+        return true;
+    }
+    dir_subpath(child, parent)
+}
+
+/// Extracts all table identifiers referenced by a single SQL statement, rejecting multi-statement SQL.
+pub fn extract_sql_tables(sql: &str) -> Result<Vec<String>, String> {
+    // Reject embedded semicolons (multi-statement injection), allowing an optional trailing semicolon.
+    let mut in_single = false;
+    let mut in_double = false;
+    let trimmed = sql.trim().trim_end_matches(';');
+    for ch in trimmed.chars() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ';' if !in_single && !in_double => {
+                return Err("Multi-statement SQL containing ';' is forbidden".into());
+            }
+            _ => {}
+        }
+    }
+
+    // Tokenize identifiers outside quoted strings
+    let mut cleaned = String::with_capacity(trimmed.len());
+    in_single = false;
+    for ch in trimmed.chars() {
+        if ch == '\'' {
+            in_single = !in_single;
+            cleaned.push(' ');
+        } else if !in_single {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+                cleaned.push(ch);
+            } else {
+                cleaned.push(' ');
+            }
+        }
+    }
+
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    let mut tables = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let upper = words[i].to_ascii_uppercase();
+        if matches!(upper.as_str(), "FROM" | "JOIN" | "INTO" | "UPDATE") {
+            if let Some(next) = words.get(i + 1) {
+                let candidate = next.to_ascii_lowercase();
+                if !matches!(candidate.as_str(), "select" | "values" | "set" | "where") {
+                    tables.push(candidate);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if upper == "TABLE" {
+            let mut j = i + 1;
+            if words
+                .get(j)
+                .is_some_and(|w| w.eq_ignore_ascii_case("IF"))
+            {
+                j += 1;
+                if words
+                    .get(j)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("NOT"))
+                {
+                    j += 1;
+                }
+                if words
+                    .get(j)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("EXISTS"))
+                {
+                    j += 1;
+                }
+            }
+            if let Some(next) = words.get(j) {
+                tables.push(next.to_ascii_lowercase());
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    tables.sort();
+    tables.dedup();
+    Ok(tables)
 }
 
 /// Validates clean absolute directory containment (`dirSubpath`), rejecting any `..` traversal.
@@ -511,6 +808,60 @@ impl CapType {
                     max_uses: up,
                 },
             ) => scope_matches(sc, sp) && ac == ap && *uc > 0 && uc <= up,
+            (
+                CapType::CliCap {
+                    allow_env: ec,
+                    allow_args: ac,
+                    allow_stdio: sc,
+                },
+                CapType::CliCap {
+                    allow_env: ep,
+                    allow_args: ap,
+                    allow_stdio: sp,
+                },
+            ) => {
+                ec.iter().all(|k| ep.iter().any(|pk| pk == k))
+                    && (!*ac || *ap)
+                    && (!*sc || *sp)
+            }
+            (CapType::ProcCap { bins: bc }, CapType::ProcCap { bins: bp }) => {
+                !bc.is_empty() && bc.iter().all(|b| bp.iter().any(|pb| pb == b))
+            }
+            (
+                CapType::SqlCap {
+                    db: dc,
+                    tables: tc,
+                    mode: mc,
+                },
+                CapType::SqlCap {
+                    db: dp,
+                    tables: tp,
+                    mode: mp,
+                },
+            ) => {
+                sql_db_matches(dc, dp)
+                    && !tc.is_empty()
+                    && tc
+                        .iter()
+                        .all(|t| tp.iter().any(|pt| pt.eq_ignore_ascii_case(t)))
+                    && mc.is_subset_of(*mp)
+            }
+            (
+                CapType::HttpServerCap {
+                    bind: bc,
+                    routes: rc,
+                },
+                CapType::HttpServerCap {
+                    bind: bp,
+                    routes: rp,
+                },
+            ) => {
+                bc == bp
+                    && !rc.is_empty()
+                    && rc
+                        .iter()
+                        .all(|r| rp.iter().any(|pr| route_matches(r, pr)))
+            }
             _ => false,
         }
     }

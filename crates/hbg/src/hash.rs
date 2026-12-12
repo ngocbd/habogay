@@ -131,6 +131,59 @@ fn encode_cap_type(buf: &mut Vec<u8>, cap: &CapType) {
             push_str(buf, audit_channel);
             push_u64(buf, *max_uses);
         }
+        CapType::CliCap {
+            allow_env,
+            allow_args,
+            allow_stdio,
+        } => {
+            buf.push(0x08);
+            let mut sorted_env = allow_env.clone();
+            sorted_env.sort();
+            sorted_env.dedup();
+            push_u32(buf, sorted_env.len() as u32);
+            for k in sorted_env {
+                push_str(buf, &k);
+            }
+            buf.push(u8::from(*allow_args));
+            buf.push(u8::from(*allow_stdio));
+        }
+        CapType::ProcCap { bins } => {
+            buf.push(0x09);
+            let mut sorted_bins = bins.clone();
+            sorted_bins.sort();
+            sorted_bins.dedup();
+            push_u32(buf, sorted_bins.len() as u32);
+            for b in sorted_bins {
+                push_str(buf, &b);
+            }
+        }
+        CapType::SqlCap { db, tables, mode } => {
+            buf.push(0x0A);
+            push_str(buf, db);
+            let mut sorted_tables = tables.clone();
+            sorted_tables.sort();
+            sorted_tables.dedup();
+            push_u32(buf, sorted_tables.len() as u32);
+            for t in sorted_tables {
+                push_str(buf, &t);
+            }
+            buf.push(match mode {
+                FsMode::Read => 0x01,
+                FsMode::Write => 0x02,
+                FsMode::ReadWrite => 0x03,
+            });
+        }
+        CapType::HttpServerCap { bind, routes } => {
+            buf.push(0x0B);
+            push_str(buf, bind);
+            let mut sorted_routes = routes.clone();
+            sorted_routes.sort();
+            sorted_routes.dedup();
+            push_u32(buf, sorted_routes.len() as u32);
+            for r in sorted_routes {
+                push_str(buf, &r);
+            }
+        }
     }
 }
 
@@ -171,6 +224,10 @@ fn encode_base_type(buf: &mut Vec<u8>, ty: &BaseType) {
             }
             encode_effs(buf, effs);
             encode_tainted_type(buf, ret);
+        }
+        BaseType::List(elem) => {
+            buf.push(0x08);
+            encode_base_type(buf, elem);
         }
     }
 }
@@ -324,6 +381,22 @@ impl<'a> Normalizer<'a> {
                     self.encode_expr(buf, e);
                 }
             }
+            Expr::List { elem_ty, items } => {
+                buf.push(0x29);
+                encode_base_type(buf, elem_ty);
+                push_u32(buf, items.len() as u32);
+                for item in items {
+                    self.encode_expr(buf, item);
+                }
+            }
+            Expr::Std { op, args } => {
+                buf.push(0x2A);
+                buf.push(op.tag());
+                push_u32(buf, args.len() as u32);
+                for a in args {
+                    self.encode_expr(buf, a);
+                }
+            }
             Expr::Attenuate { cap_var, target } => {
                 buf.push(0x30);
                 self.encode_var_ref(buf, cap_var);
@@ -364,6 +437,19 @@ impl<'a> Normalizer<'a> {
                 self.encode_var_ref(buf, approval_cap);
                 encode_cap_type(buf, requested_cap);
                 self.encode_expr(buf, reason);
+            }
+            Expr::PerformHttpServe {
+                cap_var,
+                handler_fn,
+                handler_caps,
+            } => {
+                buf.push(0x37);
+                self.encode_var_ref(buf, cap_var);
+                self.encode_var_ref(buf, handler_fn);
+                push_u32(buf, handler_caps.len() as u32);
+                for c in handler_caps {
+                    self.encode_expr(buf, c);
+                }
             }
             Expr::Handle {
                 body,

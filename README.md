@@ -6,14 +6,14 @@
 [![Rust](https://img.shields.io/badge/Rust-zero%20unsafe-orange.svg)](./crates/hbg/src/lib.rs)
 [![BunJS SDK](https://img.shields.io/badge/BunJS-%40habogay%2Fbun-f9f1e1.svg)](./packages/habogay-bun/README.md)
 
-**Habogay (`hbg`)** is an AI-native, content-addressed programming language, formally verified core calculus ($\lambda_{\text{HBG}}$), and zero-`unsafe` Rust authorization & execution kernel designed to embed directly into production **TypeScript / BunJS** enterprise services.
+**Habogay (`hbg`)** is a complete, AI-native, content-addressed programming language, formally verified core calculus ($\lambda_{\text{HBG}}$), and zero-`unsafe` Rust compiler & runtime capable of building **standalone Linux CLI tools**, **HTTP + SQLite REST backends**, and **governed enterprise AI workflows** (both standalone and embedded in **TypeScript / BunJS**).
 
 It unifies four primitives into a single static type-and-effect system:
 
-1. **Algebraic Effects** (`Net`, `Fs`, `Clock`, `HumanApproval`, `Infer`, `Mcp`, `BreakGlass`) with one-shot delimited continuations.
-2. **Fine-Grained Object Capabilities (OCap):** statically scoped, attenuable capability tokens (`NetCap`, `FsCap`, `LlmCap`, `McpCap` with organizational clearance partial order `public ⊑ internal ⊑ dept ⊑ executive` defeating Confused Deputy attacks, `BreakGlassCap` for audited emergency overrides, and Just-in-Time owner grants via `request-cap-grant`).
-3. **Static Information-Flow Taint Tracking:** two-point integrity lattice (`Trusted ⊑ Untrusted`), explicit + implicit-flow (`pc`) protection across sensitive sinks, mandatory `Untrusted` return taint on `Net`, `Infer<T>`, and `Mcp` (e.g., Atlas), and audited `Sanitizer` declassification boundaries.
-4. **Content-Addressed IR (CA-IR):** canonical De Bruijn normalization with domain-separated **BLAKE3-256** hashes covering AST + effect rows + OCap constraints + taint signatures, enabling alpha-invariant identity and tamper-evident **Durable Execution** (`checkpoint` / `resume`).
+1. **Algebraic Effects** (`Net`, `Fs`, `Clock`, `HumanApproval`, `Infer`, `Mcp`, `BreakGlass`, plus Linux OS effects `Cli`, `Proc`, `Sql`, `Http`) with one-shot delimited continuations.
+2. **Fine-Grained Object Capabilities (OCap):** statically scoped, attenuable capability tokens (`NetCap`, `FsCap`, `LlmCap`, `McpCap` with organizational clearance partial order `public ⊑ internal ⊑ dept ⊑ executive`, `BreakGlassCap`, `CliCap`, `ProcCap`, `SqlCap`, `HttpServerCap`, and Just-in-Time owner grants via `request-cap-grant`).
+3. **Static Information-Flow Taint Tracking:** two-point integrity lattice (`Trusted ⊑ Untrusted`), explicit + implicit-flow (`pc`) protection across sensitive sinks (`fs-write`, `net-post`, `sql-exec`, `proc-exec`, `break-glass`), mandatory `Untrusted` tainting on `Net`, `Infer<T>`, `Mcp`, `Cli`, and `HttpRequest`, and audited `Sanitizer` declassification boundaries.
+4. **Content-Addressed IR (CA-IR):** canonical De Bruijn normalization with domain-separated **BLAKE3-256** hashes covering AST + effect rows + OCap constraints + taint signatures, enabling alpha-invariant identity, tamper-evident **Durable Execution** (`checkpoint` / `resume`), and BLAKE3-sealed standalone Linux executables (`hbg build`).
 
 ---
 
@@ -33,11 +33,11 @@ It unifies four primitives into a single static type-and-effect system:
 | Dimension | Result | Artifact / Reproducibility |
 | :--- | :--- | :--- |
 | **Lean 4 Formal Proofs** | **1,484 LOC**, **0 `sorry`**, **0 `admit`**, **0 custom `axiom`** | [`paper/proofs/Hbg/`](./paper/proofs/Hbg/) (`lake build`) |
-| **Security Attack Suite** | **20 / 20 (100.0%)** blocked (taint, implicit flow, OCap, MCP clearance, IAM injection, checkpoint tamper/replay, break-glass budget) | [`benchmarks/results.json`](./benchmarks/results.json) |
+| **Security Attack Suite** | **20 / 20 (100.0%)** blocked (taint, implicit flow, OCap, MCP clearance, IAM injection, checkpoint tamper/replay, break-glass budget) + compile-time SQLi & CMDi blocking | [`benchmarks/results.json`](./benchmarks/results.json) & [`examples/09_sqli_and_cmdi_fail.hbg`](./examples/09_sqli_and_cmdi_fail.hbg) |
 | **Static Check Latency** | **3.13 ms** median (`4.96 ms` p95) via `target/release/hbg` from BunJS | `bun run benchmarks/run_benchmarks.ts` |
 | **Durable SQLite Cycle** | **10.98 ms** median full suspend → `bun:sqlite` → BLAKE3-verified resume (`11.7 KB` checkpoint) | [`packages/habogay-bun/`](./packages/habogay-bun/) |
 | **Token Efficiency** | **48.3% fewer tokens** (`322` vs `623`) & **62.7% fewer LOC** (`25` vs `67`) vs equivalent Python+LangGraph | [`benchmarks/run_benchmarks.ts`](./benchmarks/run_benchmarks.ts) |
-| **Rust Kernel Quality** | `#![forbid(unsafe_code)]`, `cargo clippy -- -D warnings` clean, **9 / 9** tests pass | [`crates/hbg/`](./crates/hbg/) |
+| **Rust Runtime & Compiler** | `#![forbid(unsafe_code)]`, `cargo clippy -- -D warnings` clean, **13 / 13** integration tests pass (including real HTTP+SQLite backend, Linux CLI, standalone ELF build & tamper test) | [`crates/hbg/`](./crates/hbg/) |
 | **BunJS SDK Quality** | **8 / 8** tests (**54 assertions**) pass (`WorkflowBuilder`, `injectCapabilities`, `InMemoryCheckpointStore`, `SqliteCheckpointStore`) | [`packages/habogay-bun/test/habogay.test.ts`](./packages/habogay-bun/test/habogay.test.ts) |
 
 ---
@@ -46,20 +46,25 @@ It unifies four primitives into a single static type-and-effect system:
 
 ```text
 habogay/
-├── docs/                           # Docs-First Specifications (BNF, .hbgb wire format, OCap/Taint, Enterprise)
+├── docs/                           # Docs-First Specifications (BNF, .hbgb, OCap/Taint, Enterprise, Linux Runtime)
 │   ├── 00_manifesto.md
 │   ├── 01_ca_ir_spec.md
 │   ├── 02_ocap_taint_spec.md
 │   ├── 03_effects_durable.md
 │   ├── 04_neuro_symbolic.md
-│   └── 05_enterprise_governance.md # McpCap (Atlas), BreakGlassCap, JIT CapGrant & BunJS Host Bridge
-├── examples/                       # Canonical & Enterprise .hbg Workflows
+│   ├── 05_enterprise_governance.md # McpCap (Atlas), BreakGlassCap, JIT CapGrant & BunJS Host Bridge
+│   └── 06_linux_runtime_and_stdlib.md # Linux CLI, HTTP+SQLite Backend, Stdlib, Imports & Standalone ELF Build
+├── examples/                       # Canonical Agents, Enterprise Workflows, Linux CLI & HTTP+SQLite Backend
+│   ├── lib/format.hbg              # Reusable library module (multi-file imports)
 │   ├── 01_safe_agent.hbg
 │   ├── 02_prompt_injection_fail.hbg
 │   ├── 03_cap_escalation_fail.hbg
 │   ├── 04_durable_approval.hbg
 │   ├── 05_enterprise_atlas_workflow.hbg
-│   └── 06_enterprise_break_glass.hbg
+│   ├── 06_enterprise_break_glass.hbg
+│   ├── 07_linux_cli_tool.hbg       # Real Linux CLI (CliCap + ProcCap + FsCap + imports -> standalone ELF)
+│   ├── 08_linux_http_backend.hbg   # Real Linux HTTP/1.1 + SQLite REST API (HttpServerCap + SqlCap)
+│   └── 09_sqli_and_cmdi_fail.hbg   # Compile-time SQL injection & Command injection rejection
 ├── paper/                          # Publication-Ready Paper + arXiv Tarball + Lean 4 Proofs
 │   ├── habogay.pdf                 # Compiled 9-page publication PDF
 │   ├── habogay-arxiv-submission.tar.gz
@@ -69,9 +74,9 @@ habogay/
 │       ├── lean-toolchain
 │       ├── Hbg.lean
 │       └── Hbg/{Syntax,Semantics,TypeSystem,Theorems}.lean
-├── crates/hbg/                     # Zero-unsafe Rust Reference Kernel (`hbg` CLI & library)
-│   ├── Cargo.toml
-│   ├── src/{lib,ast,bridge,parser,hash,check,eval,main}.rs
+├── crates/hbg/                     # Zero-unsafe Rust Compiler, Stdlib & Linux Runtime (`hbg`)
+│   ├── Cargo.toml                  # blake3, clap, serde/serde_json, rusqlite (bundled), tiny_http, ureq
+│   ├── src/{lib,ast,bridge,bundle,loader,parser,hash,check,stdlib,eval,main}.rs
 │   └── tests/integration.rs
 ├── packages/habogay-bun/           # Production TypeScript / BunJS SDK (`@habogay/bun`)
 │   ├── package.json / README.md
@@ -88,7 +93,7 @@ habogay/
 
 ## Quickstart
 
-### 1. Build & Test the Rust Kernel (`hbg`)
+### 1. Build & Test the Rust Compiler & Linux Runtime (`hbg`)
 
 ```bash
 cargo clippy --all-targets -- -D warnings
@@ -96,7 +101,33 @@ cargo test --all-targets
 cargo build --release
 ```
 
-### 2. Run the `hbg` CLI on Canonical & Enterprise Examples
+### 2. Build & Run Real Linux CLI Tools and HTTP + SQLite Backends in Habogay
+
+```bash
+# Scaffold a new Linux CLI or HTTP+SQLite backend project
+./target/release/hbg init ./my-api --template backend
+
+# Run a real Linux CLI tool (uses imports, CliCap, ProcCap uname, FsCap)
+./target/release/hbg run --live --quiet-outcome examples/07_linux_cli_tool.hbg -- prod_node_01
+
+# Compile any verified .hbg project into a standalone, BLAKE3-sealed Linux ELF executable!
+./target/release/hbg build examples/07_linux_cli_tool.hbg -o /tmp/hbg-sysinfo
+/tmp/hbg-sysinfo prod_node_01
+
+# Run a real Linux HTTP/1.1 + SQLite REST API backend (compile-time SQLi & route protection)
+./target/release/hbg serve examples/08_linux_http_backend.hbg --bind 127.0.0.1:18080
+# curl http://127.0.0.1:18080/health
+# curl -X POST http://127.0.0.1:18080/api/tasks/create -d '{"title":"Deploy","owner":"alice"}'
+# curl http://127.0.0.1:18080/api/tasks
+
+# Prove SQL injection & Command injection fail static verification before build/run
+./target/release/hbg check examples/09_sqli_and_cmdi_fail.hbg
+
+# Interactive REPL
+./target/release/hbg repl
+```
+
+### 3. Run Canonical AI Agent & Enterprise Governance Examples
 
 ```bash
 # Compute alpha-invariant BLAKE3 content hashes (De Bruijn CA-IR)
